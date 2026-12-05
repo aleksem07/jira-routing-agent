@@ -36,4 +36,21 @@ public class AssignmentGateTest {
         assertEquals("unknown", AssignmentGate.run(lock, receipts, "op", "worker",
                 () -> { throw new AssertionError(); }));
     }
+
+    @Test public void evidenceBindsSourceIdentityVersionAndField() {
+        String completion = "{\"worker\":\"anna\"}";
+        String proof = "DEMO-11:11:123:" + AssignmentGate.sha256(completion);
+        var source = AssignmentServlet.parseEvidence(new String[]{proof}, "DEMO-1").get(0);
+        assertTrue(source.matches(11L, 123L, completion));
+        assertFalse(source.matches(12L, 123L, completion));
+        assertFalse(source.matches(11L, 124L, completion));
+        assertFalse(source.matches(11L, 123L, completion.replace("anna", "ilya")));
+        assertFalse(source.matches(11L, 123L, null));
+        assertThrows(IllegalArgumentException.class,
+                () -> AssignmentServlet.parseEvidence(null, "DEMO-1"));
+        assertThrows(IllegalArgumentException.class,
+                () -> AssignmentServlet.parseEvidence(new String[]{proof, proof}, "DEMO-1"));
+        assertThrows(IllegalArgumentException.class,
+                () -> AssignmentServlet.parseEvidence(new String[]{proof}, "DEMO-11"));
+    }
 }
