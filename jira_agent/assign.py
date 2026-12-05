@@ -53,7 +53,12 @@ class AssignmentWorker:
         if not (snap.starts < issue.created <= snap.through <= snap.published <= self.pilot.clock()
                 <= snap.through + timedelta(seconds=settings.snapshot_age)):
             return None, "history_incomplete"
-        sources = [s for s in snap.records if s.id != issue.id and s.completion.confirmed < issue.created]
+        label = self.pilot.model.classify(issue.text)
+        if label is None:
+            return None, "unclear_request"
+        sources = [source for source in snap.records
+                   if source.id != issue.id and source.completion.label == label
+                   and source.completion.confirmed < issue.created]
         eligible = self.pilot._eligibility(key, sources, budget)
         workers = sorted(worker for worker, login in eligible.items() if login)
         aliases = {worker: f"C{i}" for i, worker in enumerate(workers, 1)}
