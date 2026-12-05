@@ -220,7 +220,7 @@ class Pilot:
             return manual("issue_changed")
         now = self.clock()
         if (not snapshot.published <= now <= snapshot.through + timedelta(seconds=settings.snapshot_age)
-                or not snapshot.starts < issue.created <= now):
+                or not snapshot.starts < issue.created <= snapshot.through):
             return manual("history_incomplete")
         label = self.model.classify(issue.text)
         if label is None:

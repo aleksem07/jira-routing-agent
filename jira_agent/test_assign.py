@@ -127,6 +127,39 @@ class AssignmentTests(unittest.TestCase):
                 self.assertNotIn(who, json.dumps(payload))
                 self.assertEqual(set(payload["candidates"]), {"C1", "C2"})
 
+    def test_choice_with_experience_only_in_another_class_does_not_send_assignment(self):
+        with scenario(self.model, two_types=True) as (worker, wire):
+            del wire.issues["DEMO-2"]
+            self.reply.return_value = decision(2)
+            with patch.object(
+                worker.reader, "assignment_operation", wraps=worker.reader.assignment_operation,
+            ) as post:
+                result, = worker.once()
+
+            self.assertEqual((result["status"], result.get("reason")), ("manual", "llm_invalid_response"))
+            self.reply.assert_called_once()
+            payload = json.loads(self.reply.call_args.args[0][1]["content"])
+            self.assertEqual(set(payload["candidates"]), {"C1"})
+            self.assertEqual([work["label"] for work in payload["candidates"]["C1"]], [["revoke", "vpn"]])
+            post.assert_not_called()
+            self.assertEqual(wire.writes, [])
+            self.assertIsNone(wire.issues[KEY]["fields"]["assignee"])
+
+    def test_no_experience_in_issue_class_skips_model_and_assignment(self):
+        with scenario(self.model) as (worker, wire):
+            fields = wire.issues[KEY]["fields"]
+            fields["description"] = "Предоставить доступ к VPN"
+            with patch.object(
+                worker.reader, "assignment_operation", wraps=worker.reader.assignment_operation,
+            ) as post:
+                result, = worker.once()
+
+            self.assertEqual((result["status"], result.get("reason")), ("manual", "no_confirmed_experience"))
+            self.reply.assert_not_called()
+            post.assert_not_called()
+            self.assertEqual(wire.writes, [])
+            self.assertIsNone(fields["assignee"])
+
     def test_unavailable_invalid_or_manual_cannot_assign(self):
         for reply in ['{"decision":"manual"}', '{}', decision(9),
                       '{"decision":"assign","candidate":"C1","sources":["S2"]}', None]:
