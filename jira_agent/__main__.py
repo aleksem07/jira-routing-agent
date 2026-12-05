@@ -103,8 +103,9 @@ def main(argv=None):
         from .llm import LLMClient
 
         if args.jira_chat:
+            from .llm import JiraChatModel
             from .task_chat import console
-            return console(_configured_client(LLMClient, args.env_file, parser))
+            return console(_configured_client(JiraChatModel, args.env_file, parser))
         if args.chat:
             return _chat(_configured_client(LLMClient, args.env_file, parser))
         prompt = sys.stdin.read(MAX_PROMPT + 1) if args.ask == "-" else args.ask

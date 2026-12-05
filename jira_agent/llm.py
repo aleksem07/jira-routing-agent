@@ -39,8 +39,14 @@ def _unique_fields(pairs):
 class LLMError(Exception):
     def __init__(self, reason, status=None):
         self.reason = reason
+        self.status = status
         message = reason if status is None else f"{reason} (HTTP {status})"
         super().__init__(message)
+
+
+class CompletionTruncated(LLMError):
+    def __init__(self):
+        super().__init__("llm_invalid_response")
 
 
 class EnvFileError(ValueError):
@@ -106,7 +112,7 @@ class LLMClient:
         content, _ = self._complete(messages, max_tokens=max_tokens, **options)
         return content
 
-    def _complete(self, messages, *, max_tokens, **options):
+    def _complete(self, messages, *, max_tokens, timeout=30, max_reply_bytes=MAX_REPLY, **options):
         body = json.dumps({
             "model": self.model,
             "messages": messages,
@@ -115,19 +121,21 @@ class LLMClient:
             **options,
         }).encode("utf-8")
         try:
-            with closing(self.connection_type(self.host, self.port, timeout=30)) as connection:
+            with closing(self.connection_type(self.host, self.port, timeout=timeout)) as connection:
                 connection.request("POST", self.path, body, self.headers)
                 with connection.getresponse() as response:
                     if response.status != 200:
                         raise LLMError("llm_unavailable", response.status)
-                    raw = response.read(MAX_REPLY + 1)
+                    raw = response.read(max_reply_bytes + 1)
         except (OSError, ValueError, http.client.HTTPException) as error:
             raise LLMError("llm_unavailable") from error
-        if len(raw) > MAX_REPLY:
+        if len(raw) > max_reply_bytes:
             raise LLMError("llm_invalid_response")
         try:
             envelope = json.loads(raw, object_pairs_hook=_unique_fields)
             choice, = envelope["choices"]
+            if choice.get("finish_reason") == "length":
+                raise CompletionTruncated()
             message = choice["message"]
             content = message["content"]
             if (choice.get("finish_reason") != "stop" or message.get("tool_calls")
@@ -140,6 +148,24 @@ class LLMClient:
         if len(tokens) != 2 or not all(type(count) is int and count >= 0 for count in tokens):
             tokens = None
         return content, tokens
+
+
+class JiraChatModel(LLMClient):
+    """Request direct JSON on gateways that support the thinking template switch."""
+
+    use_template_option = True
+
+    def complete(self, messages, *, max_tokens, **options):
+        if self.use_template_option:
+            try:
+                return super().complete(messages, max_tokens=max_tokens,
+                                        chat_template_kwargs={"enable_thinking": False}, **options)
+            except LLMError as error:
+                if error.status not in (400, 422):
+                    raise
+        content = super().complete(messages, max_tokens=max_tokens, **options)
+        self.use_template_option = False
+        return content
 
 
 class LLMClassifier(LLMClient):

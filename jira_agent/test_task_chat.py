@@ -17,7 +17,6 @@ from .jira_read import JiraAccessDenied, JiraReader
 from .journal import prepare_journal
 from .task_chat import Clarify, TaskChat
 from .test_assign import decision, scenario
-from .test_llm import text_completion
 from .test_pilot import FIELD, KEY, ORIGIN, REVIEWER, Wire, issue, snapshot
 
 
@@ -103,7 +102,17 @@ class ChatTests(unittest.TestCase):
                 payload = json.loads(body)
                 self.assertEqual(payload["model"], "synthetic-model")
                 self.assertNotIn(REVIEWER, str(headers))
-                response.read.return_value = text_completion(model.complete(payload["messages"]))
+                self.assertNotIn("timeout", payload)
+                self.assertNotIn("max_reply_bytes", payload)
+                # With thinking enabled the observed gateway exhausted even 2048 tokens
+                # on reasoning and returned an empty content string for composition.
+                complete = payload.get("chat_template_kwargs") == {"enable_thinking": False}
+                content = model.complete(payload["messages"]) if complete else ""
+                response.read.return_value = json.dumps({
+                    "choices": [{"finish_reason": "stop" if complete else "length",
+                                 "message": {"content": content, "reasoning_content": "" if complete else "x" * 2048}}],
+                    "usage": {"prompt_tokens": 123, "completion_tokens": 75 if complete else payload["max_tokens"]},
+                }).encode()
 
             connection.request.side_effect = on_request
             self.assertEqual(main(["--jira-chat", "--env-file", str(settings)]), 0)

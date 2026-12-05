@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from .__main__ import main
 from .demo import load_data
-from .llm import LLMClassifier
+from .llm import CompletionTruncated, JiraChatModel, LLMClassifier
 
 
 def completion(payload, **choice_fields):
@@ -40,6 +40,29 @@ class LLMTests(unittest.TestCase):
         report = json.loads(output.getvalue())
         self.assertEqual((report["attempts"], report["effects"]), (0, []))
         return report
+
+    def test_jira_chat_retries_without_unsupported_template_option_once(self):
+        for status in (400, 422):
+            with self.subTest(status=status):
+                client = JiraChatModel(self.settings["LLM_BASE_URL"], "test")
+                options = []
+
+                def request(method, path, body, headers):
+                    options.append(json.loads(body).get("chat_template_kwargs"))
+                    self.response.status = status if options[-1] else 200
+                    self.response.read.return_value = text_completion("{}")
+
+                self.connection.request.side_effect = request
+                for _ in range(2):
+                    self.assertEqual(client.complete([], max_tokens=2048), "{}")
+                self.assertEqual(options, [{"enable_thinking": False}, None, None])
+
+    def test_jira_chat_rejects_truncation_even_if_content_looks_complete(self):
+        self.response.read.return_value = text_completion('{"view":"waiting","ref":null}', finish_reason="length")
+        client = JiraChatModel(self.settings["LLM_BASE_URL"], "test")
+        with self.assertRaises(CompletionTruncated):
+            client.complete([], max_tokens=2048)
+        self.connection.request.assert_called_once()
 
     def test_confirmed_label_keeps_the_candidate_and_sends_only_the_description(self):
         self.response.read.return_value = completion({"label": "revoke_vpn"})
