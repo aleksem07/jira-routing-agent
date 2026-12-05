@@ -17,6 +17,10 @@ from .pilot import Pilot, Settings, Snapshot
 from .router import manual
 
 
+def jira_version(updated):
+    return str((updated - datetime(1970, 1, 1, tzinfo=timezone.utc)) // timedelta(milliseconds=1))
+
+
 class AssignmentWorker:
     def __init__(self, pilot, model, actor_token, database):
         self.pilot = pilot
@@ -50,8 +54,7 @@ class AssignmentWorker:
         if reader.issue(key, settings.reader_token, budget) != issue:
             return None, "issue_changed"
         snap = self.pilot.snapshot
-        if not (snap.starts < issue.created <= snap.through <= snap.published <= self.pilot.clock()
-                <= snap.through + timedelta(seconds=settings.snapshot_age)):
+        if not snap.covers(issue.created, self.pilot.clock(), settings.snapshot_age):
             return None, "history_incomplete"
         label = self.pilot.model.classify(issue.text)
         if label is None:
@@ -63,18 +66,22 @@ class AssignmentWorker:
         workers = sorted(worker for worker, login in eligible.items() if login)
         aliases = {worker: f"C{i}" for i, worker in enumerate(workers, 1)}
         candidates = {alias: [] for alias in aliases.values()}
+        evidence = {}
         for index, source in enumerate(sources, 1):
             work = source.completion
-            if work.worker in aliases:
-                if not self.pilot._source_visible(source, self.token, budget):
-                    return None, "evidence_restricted"
-                candidates[aliases[work.worker]].append({
-                    "id": f"S{index}", "label": list(work.label),
-                    "completed_at": work.at.isoformat(),
-                })
+            if work.worker not in aliases:
+                continue
+            digest = self.pilot._source_digest(source, self.token, budget)
+            if digest is None:
+                return None, "evidence_restricted"
+            ref = f"S{index}"
+            candidates[aliases[work.worker]].append({
+                "id": ref, "label": list(work.label), "completed_at": work.at.isoformat(),
+            })
+            evidence[ref] = ":".join((source.key, source.id, jira_version(source.updated), digest))
         if not candidates:
             return None, "no_confirmed_experience"
-        return (issue, candidates, {alias: worker for worker, alias in aliases.items()}), None
+        return (issue, candidates, {alias: worker for worker, alias in aliases.items()}, evidence), None
 
     def reconcile(self, key, candidate, op, receipt=None):
         budget = self.budget()
@@ -107,8 +114,8 @@ class AssignmentWorker:
         before, reason = self.inputs(key, self.budget())
         if reason:
             return manual(reason)
-        issue, candidates, workers = before
-        version = str((issue.updated - datetime(1970, 1, 1, tzinfo=timezone.utc)) // timedelta(milliseconds=1))
+        issue, candidates, workers, evidence = before
+        version = jira_version(issue.updated)
         existing = self.db.execute("SELECT state FROM operations WHERE scope=? AND issue=? AND version=?",
                                    (self.scope, key, version)).fetchone()
         if existing:
@@ -125,6 +132,7 @@ class AssignmentWorker:
         if self.settings.mode() != "auto":
             return manual("pilot_disabled")
         worker = workers[choice["candidate"]]
+        proofs = sorted(evidence[ref] for ref in choice["sources"])
         op = str(uuid4())
         with self.db:
             inserted = self.db.execute("INSERT OR IGNORE INTO operations VALUES(?,?,?,?,?, 'pending')",
@@ -133,7 +141,8 @@ class AssignmentWorker:
             return {"status": "in_progress"}
         try:
             receipt = self.reader.assignment_operation(self.token, self.budget(), action="assign", issue=key,
-                                                       candidate=worker, version=version, operation=op)
+                                                       candidate=worker, version=version, operation=op,
+                                                       evidence=proofs)
             return self.reconcile(key, worker, op, receipt)
         except (JiraError, KeyError, TypeError, ValueError):
             return {"status": "unknown", "operation": op}
