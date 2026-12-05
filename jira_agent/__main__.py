@@ -91,16 +91,20 @@ def main(argv=None):
     text_mode = parser.add_mutually_exclusive_group()
     text_mode.add_argument("--ask", metavar="ТЕКСТ", help="запрос к LLM. Передайте «-» для чтения из stdin")
     text_mode.add_argument("--chat", action="store_true", help="интерактивный диалог с LLM в терминале")
-    parser.add_argument("--env-file", metavar="ПУТЬ", help="файл настроек для --ask, --chat или --llm")
+    text_mode.add_argument("--jira-chat", action="store_true", help="диалог с LLM о тестовых задачах Jira")
+    parser.add_argument("--env-file", metavar="ПУТЬ", help="файл настроек для --ask, --chat, --jira-chat или --llm")
     args = parser.parse_args(argv)
-    if args.env_file is not None and args.ask is None and not args.chat and not args.llm:
-        parser.error("--env-file используется вместе с --ask, --chat или --llm")
-    if args.chat or args.ask is not None:
+    if args.env_file is not None and args.preview and not args.llm and not args.jira_chat and not args.chat and args.ask is None:
+        parser.error("--env-file используется вместе с --ask, --chat, --jira-chat или --llm")
+    if args.chat or args.jira_chat or args.ask is not None:
         if args.preview or args.llm or args.json:
-            parser.error("--ask и --chat используются отдельно от --preview, --llm и --json")
+            parser.error("--ask, --chat и --jira-chat используются отдельно от --preview, --llm и --json")
 
         from .llm import LLMClient
 
+        if args.jira_chat:
+            from .task_chat import console
+            return console(_configured_client(LLMClient, args.env_file, parser))
         if args.chat:
             return _chat(_configured_client(LLMClient, args.env_file, parser))
         prompt = sys.stdin.read(MAX_PROMPT + 1) if args.ask == "-" else args.ask

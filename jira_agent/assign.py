@@ -6,19 +6,15 @@ import os
 import sqlite3
 import sys
 from contextlib import closing
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from time import monotonic
 from uuid import uuid4
 
 from .jira_read import Budget, ISSUE_KEY, JiraError, JiraReader
 from .llm import AssignmentModel, LLMError
+from .journal import issue_version as jira_version, prepare_journal
 from .pilot import Pilot, Settings, Snapshot
 from .router import manual
-
-
-def jira_version(updated):
-    return str((updated - datetime(1970, 1, 1, tzinfo=timezone.utc)) // timedelta(milliseconds=1))
 
 
 class AssignmentWorker:
@@ -31,6 +27,7 @@ class AssignmentWorker:
         self.db = database
         self.scope = self.settings.base_url + "|" + self.settings.project
         with database:
+            prepare_journal(database)
             database.execute("""CREATE TABLE IF NOT EXISTS operations (
                 scope TEXT, issue TEXT, version TEXT, candidate TEXT, op TEXT, state TEXT,
                 PRIMARY KEY(scope, issue, version))""")
@@ -53,6 +50,12 @@ class AssignmentWorker:
             return None, "already_handled"
         if reader.issue(key, settings.reader_token, budget) != issue:
             return None, "issue_changed"
+        return issue, None
+
+    def evidence(self, issue, budget):
+        key = issue.key
+        reader = self.reader
+        settings = self.settings
         snap = self.pilot.snapshot
         if not snap.covers(issue.created, self.pilot.clock(), settings.snapshot_age):
             return None, "history_incomplete"
@@ -78,10 +81,10 @@ class AssignmentWorker:
             candidates[aliases[work.worker]].append({
                 "id": ref, "label": list(work.label), "completed_at": work.at.isoformat(),
             })
-            evidence[ref] = ":".join((source.key, source.id, jira_version(source.updated), digest))
+            evidence[ref] = (source, digest)
         if not candidates:
             return None, "no_confirmed_experience"
-        return (issue, candidates, {alias: worker for worker, alias in aliases.items()}, evidence), None
+        return (candidates, {alias: worker for worker, alias in aliases.items()}, evidence), None
 
     def reconcile(self, key, candidate, op, receipt=None):
         budget = self.budget()
@@ -111,34 +114,61 @@ class AssignmentWorker:
                                 "WHERE scope=? AND issue=? AND state='pending'", (self.scope, key)).fetchone()
         if state:
             return self.reconcile(key, *state)
-        before, reason = self.inputs(key, self.budget())
+        budget = self.budget()
+        issue, reason = self.inputs(key, budget)
         if reason:
             return manual(reason)
-        issue, candidates, workers, evidence = before
         version = jira_version(issue.updated)
+
+        def handoff(reason):
+            with self.db:
+                self.db.execute("INSERT OR REPLACE INTO manual_reviews VALUES(?,?,?,?)",
+                                (self.scope, key, version, reason))
+            return manual(reason)
+
         existing = self.db.execute("SELECT state FROM operations WHERE scope=? AND issue=? AND version=?",
                                    (self.scope, key, version)).fetchone()
         if existing:
-            # The issue was read as unassigned. Never report an earlier assignment as current.
-            return manual("previous_operation_" + existing[0])
-        if self.settings.mode() != "auto":
-            return manual("pilot_disabled")
-        choice = self.model.choose(issue.text, candidates)
-        if choice is None:
-            return manual("llm_manual")
-        after, reason = self.inputs(key, self.budget())
-        if reason or before != after:
-            return manual(reason or "issue_changed")
+            return handoff("previous_operation_" + existing[0])
+        try:
+            before, reason = self.evidence(issue, budget)
+            if reason:
+                return handoff(reason)
+            candidates, workers, references = before
+            if self.settings.mode() != "auto":
+                return manual("pilot_disabled")
+            choice = self.model.choose(issue.text, candidates)
+            if choice is None:
+                return handoff("llm_manual")
+            budget = self.budget()
+            current, reason = self.inputs(key, budget)
+            if reason or current != issue:
+                return handoff(reason or "issue_changed")
+            after, reason = self.evidence(current, budget)
+            if reason or before != after:
+                return handoff(reason or "issue_changed")
+        except LLMError as error:
+            return handoff(error.reason)
+        except (JiraError, KeyError, TypeError, ValueError):
+            return handoff("jira_unavailable")
         if self.settings.mode() != "auto":
             return manual("pilot_disabled")
         worker = workers[choice["candidate"]]
-        proofs = sorted(evidence[ref] for ref in choice["sources"])
+        selected = [references[ref] for ref in choice["sources"]]
+        proofs = sorted(":".join((src.key, src.id, jira_version(src.updated), digest))
+                        for src, digest in selected)
         op = str(uuid4())
         with self.db:
             inserted = self.db.execute("INSERT OR IGNORE INTO operations VALUES(?,?,?,?,?, 'pending')",
                                        (self.scope, key, version, worker, op)).rowcount
-        if not inserted:
-            return {"status": "in_progress"}
+            if not inserted:
+                return {"status": "in_progress"}
+            self.db.execute("DELETE FROM manual_reviews WHERE scope=? AND issue=? AND version=?",
+                            (self.scope, key, version))
+            for source, _ in selected:
+                self.db.execute("INSERT INTO decision_sources VALUES(?,?,?,?,?,?)",
+                                (self.scope, op, source.key, source.id, source.updated.isoformat(),
+                                 " / ".join(source.completion.label)))
         try:
             receipt = self.reader.assignment_operation(self.token, self.budget(), action="assign", issue=key,
                                                        candidate=worker, version=version, operation=op,
