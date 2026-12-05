@@ -19,3 +19,5 @@ def prepare_journal(database):
         scope TEXT NOT NULL, op TEXT NOT NULL, issue TEXT NOT NULL, reviewer TEXT NOT NULL,
         outcome TEXT NOT NULL, reason TEXT NOT NULL, resolved_at TEXT NOT NULL,
         PRIMARY KEY(scope, op))""")
+    database.execute("""CREATE TABLE IF NOT EXISTS receipt_cursors (
+        scope TEXT PRIMARY KEY, last_rowid INTEGER NOT NULL)""")

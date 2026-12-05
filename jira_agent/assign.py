@@ -9,17 +9,44 @@ from contextlib import closing
 from datetime import datetime, timezone
 from getpass import getpass
 from pathlib import Path
+from threading import Event
 from time import monotonic
 from uuid import UUID, uuid4
 
-from .jira_read import Budget, ISSUE_KEY, JiraAccessDenied, JiraError, JiraReader, timestamp
-from .llm import AssignmentModel, LLMError
+from .jira_read import (
+    Budget, DeadlineExceeded, DeadlineRunner, ISSUE_KEY, JiraAccessDenied, JiraError, JiraReader, timestamp,
+)
 from .journal import issue_version as jira_version, prepare_journal
+from .llm import AssignmentModel, BIDI_CONTROLS_OR_TAGS, LLMError
 from .pilot import Pilot, Settings, Snapshot
 from .router import manual
 
 
+MAX_RECEIPTS_PER_PASS = 25
 REVIEW_OUTCOMES = ("assigned", "not_applied", "human_override")
+
+
+def assignment_label(text, classify):
+    return None if BIDI_CONTROLS_OR_TAGS.search(text) else classify(text)
+
+
+def model_candidates(works):
+    workers = sorted({work.worker for _, work in works})
+    aliases = {worker: f"C{i}" for i, worker in enumerate(workers, 1)}
+    candidates = {alias: [] for alias in aliases.values()}
+    for ref, work in works:
+        candidates[aliases[work.worker]].append({"id": ref, "completed_at": work.at.isoformat()})
+    return candidates, {alias: worker for worker, alias in aliases.items()}
+
+
+class AssignmentSelection:
+    def __init__(self, model):
+        self.model = model
+        self.runner = DeadlineRunner("jira-assignment-model")
+
+    def choose(self, label, candidates, budget):
+        return self.runner.run(budget, lambda: self.model.choose(label, candidates, timeout=budget.check()),
+                               busy=LLMError("llm_busy"))
 
 
 class ResolutionError(ValueError):
@@ -33,7 +60,7 @@ def resolve_unknown(settings, reader, database, token, op, outcome, reason):
     if str(UUID(op)) != op or outcome not in REVIEW_OUTCOMES or not 1 <= len(reason) <= 500 or not reason.isprintable():
         raise ResolutionError("Supply the original operation UUID and a single-line reason of up to 500 characters")
 
-    budget = Budget(monotonic() + settings.deadline, settings.max_requests)
+    budget = Budget(monotonic() + settings.deadline, settings.max_requests, DeadlineRunner("jira-review-rest"))
     reviewer = reader.identity(token, budget, group=settings.operator_group)
     if reviewer == settings.reader_key:
         raise JiraAccessDenied
@@ -77,7 +104,8 @@ class AssignmentWorker:
         self.pilot = pilot
         self.settings = pilot.settings
         self.reader = pilot.reader
-        self.model = model
+        self.selection = AssignmentSelection(model)
+        self.jira_calls = DeadlineRunner("jira-assignment-rest")
         self.token = actor_token
         self.db = database
         self.scope = self.settings.base_url + "|" + self.settings.project
@@ -86,11 +114,12 @@ class AssignmentWorker:
             database.execute("""CREATE TABLE IF NOT EXISTS operations (
                 scope TEXT, issue TEXT, version TEXT, candidate TEXT, op TEXT, state TEXT,
                 PRIMARY KEY(scope, issue, version))""")
+            database.execute("CREATE INDEX IF NOT EXISTS operation_states ON operations(scope,state)")
             database.execute("""CREATE TABLE IF NOT EXISTS cursors
                 (scope TEXT PRIMARY KEY, last_key TEXT NOT NULL)""")
 
     def budget(self):
-        return Budget(monotonic() + self.settings.deadline, self.settings.max_requests)
+        return Budget(monotonic() + self.settings.deadline, self.settings.max_requests, self.jira_calls)
 
     def inputs(self, key, budget):
         settings, reader = self.settings, self.reader
@@ -109,40 +138,31 @@ class AssignmentWorker:
 
     def evidence(self, issue, budget):
         key = issue.key
-        reader = self.reader
         settings = self.settings
         snap = self.pilot.snapshot
         if not snap.covers(issue.created, self.pilot.clock(), settings.snapshot_age):
             return None, "history_incomplete"
-        label = self.pilot.model.classify(issue.text)
+        label = assignment_label(issue.text, self.pilot.model.classify)
         if label is None:
             return None, "unclear_request"
         sources = [source for source in snap.records
                    if source.id != issue.id and source.completion.label == label
                    and source.completion.confirmed < issue.created]
         eligible = self.pilot._eligibility(key, sources, budget)
-        workers = sorted(worker for worker, login in eligible.items() if login)
-        aliases = {worker: f"C{i}" for i, worker in enumerate(workers, 1)}
-        candidates = {alias: [] for alias in aliases.values()}
         evidence = {}
         for index, source in enumerate(sources, 1):
-            work = source.completion
-            if work.worker not in aliases:
+            if not eligible[source.completion.worker]:
                 continue
             digest = self.pilot._source_digest(source, self.token, budget)
             if digest is None:
                 return None, "evidence_restricted"
-            ref = f"S{index}"
-            candidates[aliases[work.worker]].append({
-                "id": ref, "label": list(work.label), "completed_at": work.at.isoformat(),
-            })
-            evidence[ref] = (source, digest)
-        if not candidates:
+            evidence[f"S{index}"] = (source, digest)
+        if not evidence:
             return None, "no_confirmed_experience"
-        return (candidates, {alias: worker for worker, alias in aliases.items()}, evidence), None
+        candidates, workers = model_candidates([(ref, source.completion) for ref, (source, _) in evidence.items()])
+        return (label, candidates, workers, evidence), None
 
-    def reconcile(self, key, candidate, op, receipt=None):
-        budget = self.budget()
+    def reconcile(self, key, candidate, op, budget, receipt=None):
         if receipt is None:
             receipt = self.reader.assignment_operation(self.token, budget, action="status",
                                                        issue=key, operation=op)
@@ -155,7 +175,7 @@ class AssignmentWorker:
             if not isinstance(assignee, dict):
                 return {"status": "unknown", "operation": op}
             status = "assigned" if assignee.get("key") == candidate else "human_override"
-        if status not in {"assigned", "conflict", "denied", "human_override", "not_applied"}:
+        if status not in {"assigned", "conflict", "denied", "human_override", "not_applied", "auto_disabled"}:
             return {"status": "unknown", "operation": op}
         with self.db:
             changed = self.db.execute("UPDATE operations SET state=? WHERE scope=? AND issue=? AND op=? "
@@ -166,21 +186,33 @@ class AssignmentWorker:
                 return {"status": state[0] if state else "unknown", "operation": op}
         return {"status": status, "operation": op, "candidate": candidate}
 
-    def process(self, key):
+    def process(self, key, *, reconcile_pending=True):
         if self.settings.mode() != "auto":
             return manual("pilot_disabled")
+        budget = self.budget()
         state = self.db.execute("SELECT candidate,op FROM operations "
                                 "WHERE scope=? AND issue=? AND state='pending'", (self.scope, key)).fetchone()
         if state:
-            return self.reconcile(key, *state)
-        budget = self.budget()
-        issue, reason = self.inputs(key, budget)
+            return (self.check_pending(key, *state, budget) if reconcile_pending
+                    else {"status": "unknown", "operation": state[1]})
+        try:
+            issue, reason = self.inputs(key, budget)
+        except DeadlineExceeded:
+            return manual("jira_budget_exhausted")
+        except (JiraError, KeyError, TypeError, ValueError):
+            return manual("jira_unavailable")
         if reason:
             return manual(reason)
         version = jira_version(issue.updated)
 
-        def handoff(reason):
+        def handoff(reason, unsent_op=None):
             with self.db:
+                if unsent_op is not None:
+                    removed = self.db.execute("DELETE FROM operations WHERE scope=? AND op=? AND state='pending'",
+                                              (self.scope, unsent_op)).rowcount
+                    if removed:
+                        self.db.execute("DELETE FROM decision_sources WHERE scope=? AND op=?",
+                                        (self.scope, unsent_op))
                 self.db.execute("INSERT OR REPLACE INTO manual_reviews VALUES(?,?,?,?)",
                                 (self.scope, key, version, reason))
             return manual(reason)
@@ -193,21 +225,24 @@ class AssignmentWorker:
             before, reason = self.evidence(issue, budget)
             if reason:
                 return handoff(reason)
-            candidates, workers, references = before
+            label, candidates, workers, references = before
             if self.settings.mode() != "auto":
                 return manual("pilot_disabled")
-            choice = self.model.choose(issue.text, candidates)
+            choice = self.selection.choose(label, candidates, budget)
             if choice is None:
                 return handoff("llm_manual")
-            budget = self.budget()
             current, reason = self.inputs(key, budget)
             if reason or current != issue:
                 return handoff(reason or "issue_changed")
             after, reason = self.evidence(current, budget)
             if reason or before != after:
                 return handoff(reason or "issue_changed")
+            # A successful command requires one Jira request to verify the assignee.
+            budget.require(2)
         except LLMError as error:
             return handoff(error.reason)
+        except DeadlineExceeded:
+            return handoff("jira_budget_exhausted")
         except (JiraError, KeyError, TypeError, ValueError):
             return handoff("jira_unavailable")
         if self.settings.mode() != "auto":
@@ -218,8 +253,11 @@ class AssignmentWorker:
                         for src, digest in selected)
         op = str(uuid4())
         with self.db:
-            inserted = self.db.execute("INSERT OR IGNORE INTO operations VALUES(?,?,?,?,?, 'pending')",
-                                       (self.scope, key, version, worker, op)).rowcount
+            inserted = self.db.execute(
+                "INSERT OR IGNORE INTO operations "
+                "SELECT ?,?,?,?,?,'pending' WHERE NOT EXISTS "
+                "(SELECT 1 FROM operations WHERE scope=? AND issue=? AND state='pending')",
+                (self.scope, key, version, worker, op, self.scope, key)).rowcount
             if not inserted:
                 return {"status": "in_progress"}
             self.db.execute("DELETE FROM manual_reviews WHERE scope=? AND issue=? AND version=?",
@@ -229,27 +267,50 @@ class AssignmentWorker:
                                 (self.scope, op, source.key, source.id, source.updated.isoformat(),
                                  " / ".join(source.completion.label)))
         if self.settings.mode() != "auto":
-            return {"status": "unknown", "operation": op}
+            return handoff("pilot_disabled", unsent_op=op)
+        dispatched = Event()
         try:
-            receipt = self.reader.assignment_operation(self.token, self.budget(), action="assign", issue=key,
+            receipt = self.reader.assignment_operation(self.token, budget, action="assign", issue=key,
                                                        candidate=worker, version=version, operation=op,
-                                                       evidence=proofs)
-            return self.reconcile(key, worker, op, receipt)
+                                                       label="_".join(label), evidence=proofs, on_dispatch=dispatched.set)
+            return self.reconcile(key, worker, op, budget, receipt)
+        except DeadlineExceeded:
+            reason = "jira_budget_exhausted"
         except (JiraError, KeyError, TypeError, ValueError):
-            return {"status": "unknown", "operation": op}
+            reason = "receipt_unavailable" if dispatched.is_set() else "jira_unavailable"
+        if dispatched.is_set():
+            return {"status": "unknown", "operation": op, "reason": reason}
+        return handoff(reason, unsent_op=op)
+
+    def check_pending(self, key, worker, op, budget):
+        try:
+            return self.reconcile(key, worker, op, budget)
+        except DeadlineExceeded:
+            return {"status": "unknown", "operation": op, "reason": "jira_budget_exhausted"}
+        except (JiraError, ValueError, KeyError, TypeError):
+            return {"status": "unknown", "operation": op, "reason": "receipt_unavailable"}
+
+    def pending_batch(self):
+        cursor = self.db.execute("SELECT last_rowid FROM receipt_cursors WHERE scope=?", (self.scope,)).fetchone()
+        last = cursor[0] if cursor else 0
+        query = ("SELECT rowid,issue,candidate,op FROM operations WHERE scope=? AND state='pending' "
+                 "AND rowid>? ORDER BY rowid LIMIT ?")
+        rows = self.db.execute(query, (self.scope, last, MAX_RECEIPTS_PER_PASS)).fetchall()
+        if not rows and last:
+            rows = self.db.execute(query, (self.scope, 0, MAX_RECEIPTS_PER_PASS)).fetchall()
+        return rows
 
     def once(self):
         if self.settings.mode() != "auto":
             return [{"status": "off"}]
         results = []
-        pending = self.db.execute("SELECT issue,candidate,op FROM operations "
-                                  "WHERE scope=? AND state='pending'", (self.scope,)).fetchall()
-        for key, worker, op in pending:
-            try:
-                result = self.reconcile(key, worker, op)
-            except (JiraError, ValueError, KeyError, TypeError):
-                result = {"status": "unknown", "operation": op}
+        checked = set()
+        for rowid, key, worker, op in self.pending_batch():
+            result = self.check_pending(key, worker, op, self.budget())
             results.append(dict(result, issue=key))
+            checked.add(key)
+            with self.db:
+                self.db.execute("INSERT OR REPLACE INTO receipt_cursors VALUES(?,?)", (self.scope, rowid))
         cursor = self.db.execute("SELECT last_key FROM cursors WHERE scope=?", (self.scope,)).fetchone()
         last = cursor[0] if cursor else ""
         settings = self.settings
@@ -265,13 +326,14 @@ class AssignmentWorker:
         for key in keys:
             if not ISSUE_KEY.fullmatch(key) or not key.startswith(settings.project + "-"):
                 raise ValueError("Invalid queue result")
-            try:
-                result = self.process(key)
-            except LLMError as error:
-                result = manual(error.reason)
-            except (JiraError, ValueError, KeyError, TypeError):
-                result = manual("jira_unavailable")
-            results.append(dict(result, issue=key))
+            if key not in checked:
+                try:
+                    result = self.process(key, reconcile_pending=False)
+                except DeadlineExceeded:
+                    result = manual("jira_budget_exhausted")
+                except (JiraError, ValueError, KeyError, TypeError):
+                    result = manual("jira_unavailable")
+                results.append(dict(result, issue=key))
             with self.db:
                 self.db.execute("INSERT OR REPLACE INTO cursors VALUES(?,?)", (self.scope, key))
         if not keys:

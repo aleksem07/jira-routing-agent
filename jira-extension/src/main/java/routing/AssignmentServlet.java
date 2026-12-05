@@ -39,6 +39,12 @@ public final class AssignmentServlet extends HttpServlet {
         return ComponentAccessor.getJiraAuthenticationContext().getLoggedInUser();
     }
 
+    private static boolean queueOwner(ApplicationUser user) {
+        return member(user, config("operatorGroup")) && user.getKey().equals(config("ownerKey"))
+                && !user.getKey().equals(config("agentKey")) && !user.getKey().equals(config("readerKey"))
+                && !user.getKey().equals(config("executorKey"));
+    }
+
     private static Issue visible(String key, ApplicationUser user) {
         if (key == null || !key.matches("[A-Z][A-Z0-9_]{0,31}-[1-9][0-9]{0,15}") || user == null) {
             return null;
@@ -110,6 +116,11 @@ public final class AssignmentServlet extends HttpServlet {
                 res.sendError(400);
                 return;
             }
+            String label = req.getParameter("label");
+            if (!manual && !resolving && !AssignmentGate.supportedLabel(label)) {
+                res.sendError(400);
+                return;
+            }
             String[] proofs = req.getParameterValues("evidence");
             List<AssignmentGate.Evidence> evidence;
             try {
@@ -141,9 +152,9 @@ public final class AssignmentServlet extends HttpServlet {
                         reason, () -> reviewMatches(user, key, candidate, observedVersion, outcome));
             } else {
                 String binding = user.getKey() + "|" + action + "|" + version + "|" + candidate;
-                if (!manual) binding += "|" + AssignmentGate.sha256(String.join(",", proofs));
+                if (!manual) binding += "|" + label + "|" + AssignmentGate.sha256(String.join(",", proofs));
                 status = AssignmentGate.run(lock, receipts, receiptKey, binding,
-                        () -> assign(user, key, version, candidate, manual, evidence));
+                        () -> assign(user, key, version, candidate, manual, evidence, label));
             }
         }
         res.setHeader("Cache-Control", "no-store");
@@ -154,15 +165,17 @@ public final class AssignmentServlet extends HttpServlet {
     private static boolean authorized(HttpServletRequest req, ApplicationUser user, boolean manual, boolean resolving) {
         boolean agent = user.getKey().equals(config("agentKey"));
         if (manual) return !agent && csrf().validateToken(req, req.getParameter("atl_token"));
-        if (!"1".equals(req.getHeader("X-Routing-Request"))) return false;
-        if (resolving) return !agent && !user.getKey().equals(config("readerKey"));
+        String authorization = req.getHeader("Authorization");
+        if (!"1".equals(req.getHeader("X-Routing-Request")) || authorization == null
+                || !authorization.regionMatches(true, 0, "Bearer ", 0, 7) || authorization.length() <= 7) return false;
+        if (resolving) return queueOwner(user);
         return agent;
     }
 
     private static boolean reviewMatches(ApplicationUser reviewer, String key, String candidate,
                                          String observedVersion, String outcome) {
         Issue issue = visible(key, reviewer);
-        if (issue == null || !member(reviewer, config("operatorGroup"))
+        if (issue == null || !queueOwner(reviewer)
                 || !Long.toString(issue.getUpdated().getTime()).equals(observedVersion)) return false;
         ApplicationUser assignee = issue.getAssignee();
         String current = assignee == null ? null : assignee.getKey();
@@ -187,28 +200,30 @@ public final class AssignmentServlet extends HttpServlet {
     }
 
     private static boolean sourceMatches(AssignmentGate.Evidence proof, ApplicationUser user, CustomField field,
-                                         String candidate, Instant targetCreated) {
+                                         String candidate, String label, Instant targetCreated) {
         Issue source = visible(proof.key, user);
         return source != null && config("completedStatus").equals(source.getStatusId())
                 && field.getRelevantConfig(source) != null
                 && !ComponentAccessor.getFieldLayoutManager().getFieldLayout(source).isFieldHidden(field.getId())
                 && proof.matches(source.getId(), source.getUpdated().getTime(), source.getCustomFieldValue(field),
-                                 candidate, targetCreated);
+                                 candidate, label, targetCreated);
     }
 
     private static boolean evidenceMatches(List<AssignmentGate.Evidence> evidence, ApplicationUser actor,
-                                           ApplicationUser executor, String candidate, Instant targetCreated) {
+                                           ApplicationUser executor, Issue issue, String candidate, String label) {
         ApplicationUser reader = ComponentAccessor.getUserManager().getUserByKey(config("readerKey"));
         CustomField field = ComponentAccessor.getCustomFieldManager().getCustomFieldObject(config("completionField"));
         if (reader == null || !reader.isActive() || reader.equals(actor) || reader.equals(executor) || field == null) {
             return false;
         }
-        return evidence.stream().allMatch(source -> sourceMatches(source, actor, field, candidate, targetCreated)
-                && sourceMatches(source, reader, field, candidate, targetCreated));
+        if (visible(issue.getKey(), reader) == null) return false;
+        Instant targetCreated = issue.getCreated().toInstant();
+        return evidence.stream().allMatch(source -> sourceMatches(source, actor, field, candidate, label, targetCreated)
+                && sourceMatches(source, reader, field, candidate, label, targetCreated));
     }
 
     private static String assign(ApplicationUser actor, String key, String version, String candidate, boolean manual,
-                                 List<AssignmentGate.Evidence> evidence) {
+                                 List<AssignmentGate.Evidence> evidence, String label) {
         Issue issue = visible(key, actor);
         if (issue == null || !member(actor, config("operatorGroup"))) return "denied";
         if (!config("openStatus").equals(issue.getStatusId()) || (!manual && issue.getAssignee() != null)
@@ -223,8 +238,8 @@ public final class AssignmentServlet extends HttpServlet {
         IssueService service = ComponentAccessor.getIssueService();
         IssueService.AssignValidationResult validation = service.validateAssign(executor, issue.getId(), worker.getName());
         if (!validation.isValid()) return "denied";
-        if (!manual && !evidenceMatches(evidence, actor, executor, worker.getKey(),
-                                        issue.getCreated().toInstant())) return "denied";
-        return service.assign(executor, validation).isValid() ? "assigned" : "denied";
+        if (!manual && !evidenceMatches(evidence, actor, executor, issue, worker.getKey(), label)) return "denied";
+        return AssignmentGate.writeIfEnabled(manual, () -> "true".equals(config("autoEnabled")),
+                () -> service.assign(executor, validation).isValid() ? "assigned" : "denied");
     }
 }
