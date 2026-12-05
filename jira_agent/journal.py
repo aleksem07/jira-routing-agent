@@ -15,3 +15,7 @@ def prepare_journal(database):
     database.execute("""CREATE TABLE IF NOT EXISTS manual_reviews (
         scope TEXT, issue TEXT, version TEXT, reason TEXT,
         PRIMARY KEY(scope, issue, version))""")
+    database.execute("""CREATE TABLE IF NOT EXISTS manual_resolutions (
+        scope TEXT NOT NULL, op TEXT NOT NULL, issue TEXT NOT NULL, reviewer TEXT NOT NULL,
+        outcome TEXT NOT NULL, reason TEXT NOT NULL, resolved_at TEXT NOT NULL,
+        PRIMARY KEY(scope, op))""")

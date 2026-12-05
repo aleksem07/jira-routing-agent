@@ -1,12 +1,17 @@
 package routing;
 
 import org.junit.Test;
+import java.time.Instant;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.*;
 import java.util.concurrent.locks.*;
 import static org.junit.Assert.*;
 
 public class AssignmentGateTest {
+    private static final Instant TARGET_CREATED = Instant.parse("2026-12-05T12:00:00Z");
+    private static final String COMPLETION = "{\"worker\":\"anna\",\"completed_at\":\"2026-12-04T10:00:00Z\","
+            + "\"confirmed_at\":\"2026-12-04T12:00:00+0100\",\"label\":[\"revoke\",\"vpn\"]}";
+
     private final Lock lock = new ReentrantLock();
     private final ConcurrentMap<String,String> records = new ConcurrentHashMap<>();
     private final AssignmentGate.Receipts receipts = new AssignmentGate.Receipts() {
@@ -38,19 +43,66 @@ public class AssignmentGateTest {
     }
 
     @Test public void evidenceBindsSourceIdentityVersionAndField() {
-        String completion = "{\"worker\":\"anna\"}";
-        String proof = "DEMO-11:11:123:" + AssignmentGate.sha256(completion);
+        String proof = "DEMO-11:11:123:" + AssignmentGate.sha256(COMPLETION);
         var source = AssignmentServlet.parseEvidence(new String[]{proof}, "DEMO-1").get(0);
-        assertTrue(source.matches(11L, 123L, completion));
-        assertFalse(source.matches(12L, 123L, completion));
-        assertFalse(source.matches(11L, 124L, completion));
-        assertFalse(source.matches(11L, 123L, completion.replace("anna", "ilya")));
-        assertFalse(source.matches(11L, 123L, null));
+        assertTrue(source.matches(11L, 123L, COMPLETION, "anna", TARGET_CREATED));
+        assertFalse(source.matches(12L, 123L, COMPLETION, "anna", TARGET_CREATED));
+        assertFalse(source.matches(11L, 124L, COMPLETION, "anna", TARGET_CREATED));
+        assertFalse(source.matches(11L, 123L, COMPLETION.replace("anna", "ilya"), "anna", TARGET_CREATED));
+        assertFalse(source.matches(11L, 123L, null, "anna", TARGET_CREATED));
         assertThrows(IllegalArgumentException.class,
                 () -> AssignmentServlet.parseEvidence(null, "DEMO-1"));
         assertThrows(IllegalArgumentException.class,
                 () -> AssignmentServlet.parseEvidence(new String[]{proof, proof}, "DEMO-1"));
         assertThrows(IllegalArgumentException.class,
                 () -> AssignmentServlet.parseEvidence(new String[]{proof}, "DEMO-11"));
+    }
+
+    @Test public void evidenceRequiresSelectedWorkerAndConfirmationBeforeTargetCreation() {
+        var source = new AssignmentGate.Evidence("DEMO-11:11:123:" + AssignmentGate.sha256(COMPLETION));
+        assertFalse(source.matches(11L, 123L, COMPLETION, "ilya", TARGET_CREATED));
+        assertFalse(source.matches(11L, 123L, COMPLETION, "anna", Instant.parse("2026-12-04T11:00:00Z")));
+        assertFalse(source.matches(11L, 123L, COMPLETION, "anna", Instant.parse("2026-12-04T10:59:59Z")));
+        assertTrue(source.matches(11L, 123L, COMPLETION, "anna", Instant.parse("2026-12-04T11:00:00.001Z")));
+    }
+
+    @Test public void rejectsMalformedCompletionEvenWithMatchingDigest() {
+        for (String invalid : new String[]{
+                COMPLETION.replace("2026-12-04T12:00:00+0100", "yesterday"),
+                COMPLETION.replace("2026-12-04T12:00:00+0100", "2026-12-04T09:00:00Z"),
+                COMPLETION.replace("\"worker\":\"anna\"", "\"worker\":\"ilya\",\"worker\":\"anna\""),
+                COMPLETION + " {}"}) {
+            var source = new AssignmentGate.Evidence("DEMO-11:11:123:" + AssignmentGate.sha256(invalid));
+            assertFalse(source.matches(11L, 123L, invalid, "anna", TARGET_CREATED));
+        }
+    }
+
+    @Test public void reviewedUnknownIsTerminalAndRejectsLateAssignment() {
+        String original = "agent|assign|123|anna";
+        assertEquals("not_applied", AssignmentGate.resolveUnknown(lock, receipts, "op", original,
+                "duty", "not_applied", "Reviewed issue history", () -> true));
+        assertEquals("denied", AssignmentGate.run(lock, receipts, "op", original + "|digest",
+                () -> { throw new AssertionError("Late assignment must not write"); }));
+        assertEquals("not_applied", AssignmentGate.resolveUnknown(lock, receipts, "op", original,
+                "duty", "not_applied", "Reviewed issue history",
+                () -> { throw new AssertionError("The same decision is already recorded"); }));
+        assertEquals("conflict", AssignmentGate.resolveUnknown(lock, receipts, "op", original,
+                "duty", "human_override", "Different decision", () -> true));
+    }
+
+    @Test public void manualReviewChecksCurrentVersionAndPreservesKnownReceipt() {
+        String original = "agent|assign|123|anna";
+        assertEquals("conflict", AssignmentGate.resolveUnknown(lock, receipts, "op", original,
+                "duty", "assigned", "No receipt", () -> true));
+        records.put("op", original + "|digest|unknown");
+        assertEquals("conflict", AssignmentGate.resolveUnknown(lock, receipts, "op", original,
+                "duty", "assigned", "Stale issue", () -> false));
+        assertEquals(original + "|digest|unknown", records.get("op"));
+        assertEquals("assigned", AssignmentGate.resolveUnknown(lock, receipts, "op", original,
+                "duty", "assigned", "Verified assignment", () -> true));
+        records.put("other-op", original + "|digest|conflict");
+        assertEquals("conflict", AssignmentGate.resolveUnknown(lock, receipts, "other-op", original,
+                "duty", "not_applied", "Already resolved", () -> true));
+        assertEquals(original + "|digest|conflict", records.get("other-op"));
     }
 }

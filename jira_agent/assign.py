@@ -1,4 +1,4 @@
-"""One scheduled pass over a Jira queue, using an LLM and conditional writes."""
+"""Process a Jira queue or close an unknown assignment after manual review."""
 
 import argparse
 import json
@@ -6,15 +6,70 @@ import os
 import sqlite3
 import sys
 from contextlib import closing
+from datetime import datetime, timezone
+from getpass import getpass
 from pathlib import Path
 from time import monotonic
-from uuid import uuid4
+from uuid import UUID, uuid4
 
-from .jira_read import Budget, ISSUE_KEY, JiraError, JiraReader
+from .jira_read import Budget, ISSUE_KEY, JiraAccessDenied, JiraError, JiraReader, timestamp
 from .llm import AssignmentModel, LLMError
 from .journal import issue_version as jira_version, prepare_journal
 from .pilot import Pilot, Settings, Snapshot
 from .router import manual
+
+
+REVIEW_OUTCOMES = ("assigned", "not_applied", "human_override")
+
+
+class ResolutionError(ValueError):
+    """The operation could not be closed after manual review."""
+
+
+def resolve_unknown(settings, reader, database, token, op, outcome, reason):
+    if settings.mode() != "off":
+        raise ResolutionError("Switch the queue to off before resolving an operation")
+    reason = reason.strip()
+    if str(UUID(op)) != op or outcome not in REVIEW_OUTCOMES or not 1 <= len(reason) <= 500 or not reason.isprintable():
+        raise ResolutionError("Supply the original operation UUID and a single-line reason of up to 500 characters")
+
+    budget = Budget(monotonic() + settings.deadline, settings.max_requests)
+    reviewer = reader.identity(token, budget, group=settings.operator_group)
+    if reviewer == settings.reader_key:
+        raise JiraAccessDenied
+    scope = settings.base_url + "|" + settings.project
+    row = database.execute("SELECT issue,candidate,version FROM operations "
+                           "WHERE scope=? AND op=? AND state='pending'", (scope, op)).fetchone()
+    if row is None:
+        raise ResolutionError("No pending operation in the configured queue")
+    key, candidate, version = row
+    if not ISSUE_KEY.fullmatch(key) or not key.startswith(settings.project + "-"):
+        raise ResolutionError("The operation refers to an issue outside the configured project")
+
+    issue = reader._get("issue/" + key, token, budget, fields="project,issuetype,updated")
+    fields = issue["fields"]
+    if (issue["key"] != key or fields["project"]["key"] != settings.project
+            or fields["issuetype"]["id"] != settings.issue_type):
+        raise JiraAccessDenied
+    observed_version = jira_version(timestamp(fields["updated"]))
+    if settings.mode() != "off":
+        raise ResolutionError("The queue mode changed during verification")
+
+    receipt = reader.assignment_operation(token, budget, action="resolve", issue=key, operation=op,
+                                           candidate=candidate, version=version, observed_version=observed_version,
+                                           outcome=outcome, reason=reason)
+    if receipt != {"status": outcome}:
+        raise ResolutionError("Jira did not confirm the reviewed outcome")
+    resolved_at = datetime.now(timezone.utc).isoformat()
+    with database:
+        changed = database.execute("UPDATE operations SET state=? WHERE scope=? AND issue=? AND op=? "
+                                   "AND state='pending'", (outcome, scope, key, op)).rowcount
+        if changed != 1:
+            raise ResolutionError("The local operation changed during review")
+        prepare_journal(database)
+        database.execute("INSERT INTO manual_resolutions VALUES(?,?,?,?,?,?,?)",
+                         (scope, op, key, reviewer, outcome, reason, resolved_at))
+    return {"status": outcome, "issue": key, "operation": op, "reviewed": True}
 
 
 class AssignmentWorker:
@@ -100,11 +155,15 @@ class AssignmentWorker:
             if not isinstance(assignee, dict):
                 return {"status": "unknown", "operation": op}
             status = "assigned" if assignee.get("key") == candidate else "human_override"
-        if status not in {"assigned", "conflict", "denied", "human_override"}:
+        if status not in {"assigned", "conflict", "denied", "human_override", "not_applied"}:
             return {"status": "unknown", "operation": op}
         with self.db:
-            self.db.execute("UPDATE operations SET state=? WHERE scope=? AND op=?",
-                            (status, self.scope, op))
+            changed = self.db.execute("UPDATE operations SET state=? WHERE scope=? AND issue=? AND op=? "
+                                      "AND state='pending'", (status, self.scope, key, op)).rowcount
+            if not changed:
+                state = self.db.execute("SELECT state FROM operations WHERE scope=? AND issue=? AND op=?",
+                                        (self.scope, key, op)).fetchone()
+                return {"status": state[0] if state else "unknown", "operation": op}
         return {"status": status, "operation": op, "candidate": candidate}
 
     def process(self, key):
@@ -169,6 +228,8 @@ class AssignmentWorker:
                 self.db.execute("INSERT INTO decision_sources VALUES(?,?,?,?,?,?)",
                                 (self.scope, op, source.key, source.id, source.updated.isoformat(),
                                  " / ".join(source.completion.label)))
+        if self.settings.mode() != "auto":
+            return {"status": "unknown", "operation": op}
         try:
             receipt = self.reader.assignment_operation(self.token, self.budget(), action="assign", issue=key,
                                                        candidate=worker, version=version, operation=op,
@@ -221,22 +282,42 @@ class AssignmentWorker:
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--once", required=True, action="store_true")
+    actions = parser.add_mutually_exclusive_group(required=True)
+    actions.add_argument("--once", action="store_true")
+    actions.add_argument("--resolve-operation", metavar="UUID")
+    parser.add_argument("--outcome", choices=REVIEW_OUTCOMES, help="result verified in the Jira change log")
+    parser.add_argument("--reason", help="reason for manually closing the original operation")
     parser.add_argument("--env-file", help="LLM connection settings")
     args = parser.parse_args(argv)
+    if args.resolve_operation and (args.outcome is None or args.reason is None or args.env_file):
+        parser.error("--resolve-operation requires --outcome and --reason and uses no LLM settings")
+    if args.once and (args.outcome is not None or args.reason is not None):
+        parser.error("--outcome and --reason require --resolve-operation")
     try:
         settings = Settings.from_environment(os.environ)
-        if settings.mode() != "auto":
+        if args.once and settings.mode() != "auto":
             print('{"status":"off"}')
             return 0
-        pilot = Pilot(settings, Snapshot.load(settings), JiraReader(settings.base_url, settings.completion_field))
-        model = AssignmentModel.from_environment(args.env_file)
         state_path = Path(os.environ["JIRA_ASSIGN_STATE_DB"])
         if not state_path.is_absolute():
             raise ValueError("An absolute persistent state path is required")
+        reader = JiraReader(settings.base_url, settings.completion_field)
+        if args.resolve_operation:
+            if not sys.stdin.isatty():
+                raise ResolutionError("Run manual resolution from a terminal to enter the operator Jira PAT")
+            with closing(sqlite3.connect(state_path.as_uri() + "?mode=rw", uri=True)) as database:
+                result = resolve_unknown(settings, reader, database, getpass("Operator Jira PAT: "),
+                                         args.resolve_operation, args.outcome, args.reason)
+            print(json.dumps(result, ensure_ascii=False))
+            return 0
+        pilot = Pilot(settings, Snapshot.load(settings), reader)
+        model = AssignmentModel.from_environment(args.env_file)
         with closing(sqlite3.connect(state_path)) as database:
             worker = AssignmentWorker(pilot, model, os.environ["JIRA_ASSIGN_AGENT_TOKEN"], database)
             print(json.dumps(worker.once(), ensure_ascii=False))
+    except ResolutionError as error:
+        print(str(error), file=sys.stderr)
+        return 1
     except (OSError, sqlite3.Error, JiraError, KeyError, ValueError, TypeError):
         print("Assignment run failed: check configuration, storage and Jira connectivity", file=sys.stderr)
         return 1

@@ -2,20 +2,26 @@
 
 import argparse
 import hashlib
+import io
 import json
 import sqlite3
 import tempfile
 import unittest
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
+from uuid import uuid4
 
-from .assign import AssignmentWorker
-from .jira_read import JiraReader, timestamp
+from .assign import AssignmentWorker, ResolutionError, main as assignment_main, resolve_unknown
+from .jira_read import JiraAccessDenied, JiraReader, timestamp
+from .journal import issue_version
 from .llm import AssignmentModel, LLMError
 from .pilot import Settings, Snapshot, Pilot
-from .test_pilot import Wire, snapshot, issue, KEY, FIELD, OPERATOR, ORIGIN, READER
+from .test_pilot import Wire, snapshot, issue, user, KEY, FIELD, OPERATOR, ORIGIN, READER
+
+
+DUTY = "test-duty-token"
 
 
 class AssignmentWire(Wire):
@@ -26,6 +32,9 @@ class AssignmentWire(Wire):
         self.assignment_calls = []
         self.after_commit_error = False
         self.before_assign = None
+        self.before_resolve = None
+        self.resolution_calls = []
+        self.actors[DUTY] = user("duty", "operators")
 
     def connection_for_assignment(self, timeout):
         wire = self
@@ -44,10 +53,25 @@ class AssignmentWire(Wire):
                     rows = rows[:int(params["maxResults"][0])]
                     self.status, value = 200, {"issues": rows}
                 elif path == "/jira/plugins/servlet/jira-routing/assignment":
-                    assert method == "POST" and headers["Authorization"] == "Bearer " + OPERATOR
+                    assert method == "POST"
                     parameters = parse_qs(body)
                     fields = {k: v[0] for k, v in parameters.items()}
                     op = fields["operation"]
+                    if fields["action"] == "resolve":
+                        assert headers["Authorization"] == "Bearer " + DUTY
+                        row = wire.issues[fields["issue"]]["fields"]
+                        wire.resolution_calls.append(fields)
+                        if wire.before_resolve:
+                            wire.before_resolve(row)
+                        if (wire.receipts.get(op, "unknown") == "unknown"
+                                and fields["observed_version"] == issue_version(timestamp(row["updated"]))):
+                            wire.receipts[op] = fields["outcome"]
+                            status = fields["outcome"]
+                        else:
+                            status = "conflict"
+                        self.status, self.raw = 200, json.dumps({"status": status}).encode()
+                        return
+                    assert headers["Authorization"] == "Bearer " + OPERATOR
                     if fields["action"] == "assign" and op not in wire.receipts:
                         wire.assignment_calls.append(fields["issue"])
                         row = wire.issues[fields["issue"]]["fields"]
@@ -260,6 +284,96 @@ class AssignmentTests(unittest.TestCase):
             self.assertEqual((second["status"], first["operation"]), ("assigned", second["operation"]))
             self.assertEqual(wire.writes, [(KEY, "anna")])
             self.reply.assert_called_once()
+
+    def test_operator_closes_operation_interrupted_before_send_and_prevents_replay(self):
+        with scenario(self.model) as (worker, wire):
+            op = self.pending(worker, wire)
+            worker.settings.mode_file.write_text("off")
+            result = resolve_unknown(worker.settings, worker.reader, worker.db, DUTY, op,
+                                     "not_applied", "Назначение отсутствует в журнале Jira")
+
+            self.assertEqual(result, {"status": "not_applied", "issue": KEY, "operation": op, "reviewed": True})
+            saved = worker.db.execute("SELECT reviewer,outcome,reason,resolved_at FROM manual_resolutions").fetchone()
+            self.assertEqual(saved[:3], ("duty", "not_applied", "Назначение отсутствует в журнале Jira"))
+            self.assertIsNotNone(timestamp(saved[3]))
+            with self.assertRaisesRegex(ResolutionError, "No pending operation"):
+                resolve_unknown(worker.settings, worker.reader, worker.db, DUTY, op, "not_applied", "Повтор")
+            self.assertEqual(len(wire.resolution_calls), 1)
+
+            worker.settings.mode_file.write_text("auto")
+            self.assertEqual(worker.process(KEY)["reason"], "previous_operation_not_applied")
+            self.assertEqual(wire.assignment_calls, [])
+            self.reply.assert_not_called()
+
+    def test_manual_review_of_assignment_with_unknown_receipt_does_not_send_again(self):
+        with scenario(self.model) as (worker, wire):
+            wire.after_commit_error = True
+            result = worker.process(KEY)
+            self.assertEqual(result["status"], "unknown")
+            op = result["operation"]
+            wire.receipts[op] = "unknown"
+            worker.settings.mode_file.write_text("off")
+            reviewed = resolve_unknown(worker.settings, worker.reader, worker.db, DUTY, op,
+                                       "assigned", "Назначение подтверждено журналом Jira")
+            self.assertEqual(reviewed["status"], "assigned")
+            self.assertEqual(wire.writes, [(KEY, "anna")])
+            self.assertEqual(wire.assignment_calls, [KEY])
+            self.reply.assert_called_once()
+
+    def test_issue_changed_during_manual_review_preserves_pending_operation(self):
+        with scenario(self.model) as (worker, wire):
+            op = self.pending(worker, wire)
+            worker.settings.mode_file.write_text("off")
+            wire.before_resolve = lambda fields: fields.update(
+                assignee={"key": "ilya"}, updated="2026-12-05T12:01:00Z")
+            with self.assertRaisesRegex(ResolutionError, "Jira did not confirm"):
+                resolve_unknown(worker.settings, worker.reader, worker.db, DUTY, op, "not_applied", "Сверено")
+
+            self.assertEqual(worker.db.execute("SELECT state FROM operations").fetchone(), ("pending",))
+            self.assertIsNone(worker.db.execute("SELECT reviewer FROM manual_resolutions").fetchone())
+            self.assertEqual(wire.issues[KEY]["fields"]["assignee"]["key"], "ilya")
+            self.assertEqual(wire.assignment_calls, [])
+
+    def test_resolution_requires_paused_queue_and_operator_access(self):
+        with scenario(self.model) as (worker, wire):
+            op = self.pending(worker, wire)
+            with self.assertRaisesRegex(ResolutionError, "Switch the queue to off"):
+                resolve_unknown(worker.settings, worker.reader, worker.db, DUTY, op, "not_applied", "Сверено")
+            worker.settings.mode_file.write_text("off")
+            with self.assertRaises(JiraAccessDenied):
+                resolve_unknown(worker.settings, worker.reader, worker.db, READER, op, "not_applied", "Сверено")
+            self.assertEqual(wire.resolution_calls, [])
+            self.assertEqual(worker.db.execute("SELECT state FROM operations").fetchone(), ("pending",))
+
+    def test_manual_resolution_cli_uses_existing_journal_without_loading_snapshot_or_model(self):
+        with scenario(self.model) as (worker, wire):
+            op = self.pending(worker, wire)
+            worker.settings.mode_file.write_text("off")
+            state_path = worker.settings.mode_file.parent / "operations.sqlite"
+            with closing(sqlite3.connect(state_path)) as stored:
+                worker.db.backup(stored)
+            output = io.StringIO()
+            with patch.dict("os.environ", {"JIRA_ASSIGN_STATE_DB": str(state_path)}, clear=True), \
+                    patch("jira_agent.assign.Settings.from_environment", return_value=worker.settings), \
+                    patch("jira_agent.assign.JiraReader", return_value=worker.reader), \
+                    patch("jira_agent.assign.sys.stdin.isatty", return_value=True), \
+                    patch("jira_agent.assign.getpass", return_value=DUTY), \
+                    patch("jira_agent.assign.Snapshot.load", side_effect=AssertionError("Snapshot loaded")), \
+                    patch("jira_agent.assign.AssignmentModel.from_environment", side_effect=AssertionError("LLM loaded")), \
+                    redirect_stdout(output):
+                exit_code = assignment_main(["--resolve-operation", op, "--outcome", "not_applied", "--reason", "Сверено"])
+            self.assertEqual(exit_code, 0)
+            self.assertEqual(json.loads(output.getvalue())["operation"], op)
+            self.assertEqual(wire.assignment_calls, [])
+            with closing(sqlite3.connect(state_path)) as stored:
+                self.assertEqual(stored.execute("SELECT state FROM operations").fetchone(), ("not_applied",))
+
+    def pending(self, worker, wire):
+        op = str(uuid4())
+        version = issue_version(timestamp(wire.issues[KEY]["fields"]["updated"]))
+        with worker.db:
+            worker.db.execute("INSERT INTO operations VALUES(?,?,?,?,?, 'pending')", (worker.scope, KEY, version, "anna", op))
+        return op
 
     def test_disabled_or_restricted_sources_skip_model(self):
         with scenario(self.model) as (worker, wire):
