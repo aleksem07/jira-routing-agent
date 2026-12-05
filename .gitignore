@@ -37,6 +37,7 @@
 !/jira_agent/data/dataset.json
 !/jira_agent/data/expected.json
 !/jira_agent/data/holdout.json
+!/jira_agent/data/auto-holdout.json
 !/jira-extension/
 !/jira-extension/src/
 !/jira-extension/src/main/

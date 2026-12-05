@@ -38,6 +38,6 @@ python3 -B -m jira_agent --jira-chat --env-file .env
 - `mvn --batch-mode -f jira-extension/pom.xml verify` с JDK 17 запускает Java-тесты и собирает JAR расширения. GitHub Actions выполняет эту проверку в каждом PR в `main`.
 - `python3 -B -m jira_agent.test_assign --env-file .env` отправляет подключённой модели две вымышленные заявки. Тест записывает выбор в локальную имитацию Jira и перечитывает исполнителей. При успехе отчёт содержит `passed: true`.
 - `python3 -B -m jira_agent.evaluation jira_agent/data/holdout.json` оценивает качество рекомендаций на размеченном примере. [Как читать отчёт](INTEGRATION.md#пример-отчёта)
-- `python3 -B -m jira_agent.evaluation holdout.json --auto --env-file .env` сравнивает выбор локальной LLM с ранжированием на отложенной выборке без обращения к Jira. [Метрики и формат выборки](INTEGRATION.md#отдельная-оценка-классификации-и-llm)
+- `python3 -B -m jira_agent.evaluation jira_agent/data/auto-holdout.json --auto --env-file .env` сравнивает выбор локальной LLM с ранжированием на синтетических заявках, включая случаи равного опыта. Оценщик не обращается к Jira. [Метрики и формат выборки](INTEGRATION.md#отдельная-оценка-классификации-и-llm)
 
 Для ревью выберите [проектный навык](AGENTS.md#навыки-для-ревью) и сверьте [допустимые эффекты режима](INTEGRATION.md#допустимые-эффекты-по-режимам).
