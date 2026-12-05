@@ -5,6 +5,15 @@
 !/README.md
 !/EVIDENCE.md
 !/env.example
+!/.githooks/
+!/.githooks/pre-commit
+!/.githooks/pre-push
+!/.github/
+!/.github/workflows/
+!/.github/workflows/version.yml
+!/scripts/
+!/scripts/git_guard.py
+!/scripts/version.py
 !/jira_agent/
 !/jira_agent/*.py
 !/jira_agent/data/
