@@ -35,6 +35,7 @@ python3 -B -m jira_agent --jira-chat --env-file .env
 ### Команды проверки
 
 - `python3 -B -m jira_agent.ci` запускает локальные тесты и проверки на синтетических данных.
+- `mvn --batch-mode -f jira-extension/pom.xml verify` с JDK 17 запускает Java-тесты и собирает JAR расширения. GitHub Actions выполняет эту проверку в каждом PR в `main`.
 - `python3 -B -m jira_agent.test_assign --env-file .env` отправляет подключённой модели две вымышленные заявки. Тест записывает выбор в локальную имитацию Jira и перечитывает исполнителей. При успехе отчёт содержит `passed: true`.
 - `python3 -B -m jira_agent.evaluation jira_agent/data/holdout.json` оценивает качество рекомендаций на размеченном примере. [Как читать отчёт](INTEGRATION.md#пример-отчёта)
 
