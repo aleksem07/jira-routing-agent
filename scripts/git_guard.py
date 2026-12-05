@@ -24,6 +24,7 @@ PUBLIC_FILES = {
     b".claude/commands/jira-security-review.md",
     b".claude/commands/jira-spec-check.md",
     b".githooks/pre-commit", b".githooks/pre-push", b".github/workflows/version.yml",
+    b"hermes_plugin/__init__.py", b"hermes_plugin/plugin.yaml",
     b"scripts/git_guard.py", b"scripts/version.py",
     b"jira_agent/data/dataset.json", b"jira_agent/data/expected.json", b"jira_agent/data/holdout.json",
     b"jira_agent/data/auto-holdout.json",

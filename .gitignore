@@ -31,6 +31,9 @@
 !/scripts/
 !/scripts/git_guard.py
 !/scripts/version.py
+!/hermes_plugin/
+!/hermes_plugin/__init__.py
+!/hermes_plugin/plugin.yaml
 !/jira_agent/
 !/jira_agent/*.py
 !/jira_agent/data/

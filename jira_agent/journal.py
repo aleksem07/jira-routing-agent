@@ -21,3 +21,6 @@ def prepare_journal(database):
         PRIMARY KEY(scope, op))""")
     database.execute("""CREATE TABLE IF NOT EXISTS receipt_cursors (
         scope TEXT PRIMARY KEY, last_rowid INTEGER NOT NULL)""")
+    database.execute("""CREATE TABLE IF NOT EXISTS mcp_assignments (
+        scope TEXT NOT NULL, op TEXT NOT NULL, actor TEXT NOT NULL,
+        PRIMARY KEY(scope, op))""")

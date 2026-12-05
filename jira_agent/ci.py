@@ -24,6 +24,7 @@ NETWORK_OR_PROCESS_MODULES = {
     "urllib.request", "urllib3", "websocket", "websockets", "wsgiref.simple_server", "xmlrpc.client",
 }
 NETWORK_EXCEPTIONS = {
+    "atlassian_mcp.py": {"httpx.AsyncClient", "httpx.Timeout", "ssl"},
     "llm.py": {"http.client"},
     "jira_read.py": {"http.client"},
     "pilot.py": {"wsgiref.simple_server.WSGIRequestHandler", "wsgiref.simple_server.make_server"},
