@@ -12,13 +12,15 @@ permissions:
 
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
       - run: python3 -E -s -B -m jira_agent.ci
       - run: python3 -E -s -B -m jira_agent
+      - name: Test and build the Jira extension
+        run: JAVA_HOME="${JAVA_HOME_17_X64:?}" mvn --batch-mode -f jira-extension/pom.xml verify
 
   tag:
     if: github.ref == 'refs/heads/main'

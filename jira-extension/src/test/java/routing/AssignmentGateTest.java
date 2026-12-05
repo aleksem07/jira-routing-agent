@@ -45,11 +45,11 @@ public class AssignmentGateTest {
     @Test public void evidenceBindsSourceIdentityVersionAndField() {
         String proof = "DEMO-11:11:123:" + AssignmentGate.sha256(COMPLETION);
         var source = AssignmentServlet.parseEvidence(new String[]{proof}, "DEMO-1").get(0);
-        assertTrue(source.matches(11L, 123L, COMPLETION, "anna", TARGET_CREATED));
-        assertFalse(source.matches(12L, 123L, COMPLETION, "anna", TARGET_CREATED));
-        assertFalse(source.matches(11L, 124L, COMPLETION, "anna", TARGET_CREATED));
-        assertFalse(source.matches(11L, 123L, COMPLETION.replace("anna", "ilya"), "anna", TARGET_CREATED));
-        assertFalse(source.matches(11L, 123L, null, "anna", TARGET_CREATED));
+        assertTrue(source.matches(11L, 123L, COMPLETION, "anna", "revoke_vpn", TARGET_CREATED));
+        assertFalse(source.matches(12L, 123L, COMPLETION, "anna", "revoke_vpn", TARGET_CREATED));
+        assertFalse(source.matches(11L, 124L, COMPLETION, "anna", "revoke_vpn", TARGET_CREATED));
+        assertFalse(source.matches(11L, 123L, COMPLETION.replace("anna", "ilya"), "anna", "revoke_vpn", TARGET_CREATED));
+        assertFalse(source.matches(11L, 123L, null, "anna", "revoke_vpn", TARGET_CREATED));
         assertThrows(IllegalArgumentException.class,
                 () -> AssignmentServlet.parseEvidence(null, "DEMO-1"));
         assertThrows(IllegalArgumentException.class,
@@ -60,10 +60,11 @@ public class AssignmentGateTest {
 
     @Test public void evidenceRequiresSelectedWorkerAndConfirmationBeforeTargetCreation() {
         var source = new AssignmentGate.Evidence("DEMO-11:11:123:" + AssignmentGate.sha256(COMPLETION));
-        assertFalse(source.matches(11L, 123L, COMPLETION, "ilya", TARGET_CREATED));
-        assertFalse(source.matches(11L, 123L, COMPLETION, "anna", Instant.parse("2026-12-04T11:00:00Z")));
-        assertFalse(source.matches(11L, 123L, COMPLETION, "anna", Instant.parse("2026-12-04T10:59:59Z")));
-        assertTrue(source.matches(11L, 123L, COMPLETION, "anna", Instant.parse("2026-12-04T11:00:00.001Z")));
+        assertFalse(source.matches(11L, 123L, COMPLETION, "ilya", "revoke_vpn", TARGET_CREATED));
+        assertFalse(source.matches(11L, 123L, COMPLETION, "anna", "grant_vpn", TARGET_CREATED));
+        assertFalse(source.matches(11L, 123L, COMPLETION, "anna", "revoke_vpn", Instant.parse("2026-12-04T11:00:00Z")));
+        assertFalse(source.matches(11L, 123L, COMPLETION, "anna", "revoke_vpn", Instant.parse("2026-12-04T10:59:59Z")));
+        assertTrue(source.matches(11L, 123L, COMPLETION, "anna", "revoke_vpn", Instant.parse("2026-12-04T11:00:00.001Z")));
     }
 
     @Test public void rejectsMalformedCompletionEvenWithMatchingDigest() {
@@ -73,7 +74,7 @@ public class AssignmentGateTest {
                 COMPLETION.replace("\"worker\":\"anna\"", "\"worker\":\"ilya\",\"worker\":\"anna\""),
                 COMPLETION + " {}"}) {
             var source = new AssignmentGate.Evidence("DEMO-11:11:123:" + AssignmentGate.sha256(invalid));
-            assertFalse(source.matches(11L, 123L, invalid, "anna", TARGET_CREATED));
+            assertFalse(source.matches(11L, 123L, invalid, "anna", "revoke_vpn", TARGET_CREATED));
         }
     }
 
@@ -105,4 +106,52 @@ public class AssignmentGateTest {
                 "duty", "not_applied", "Already resolved", () -> true));
         assertEquals(original + "|digest|conflict", records.get("other-op"));
     }
+
+    @Test public void disabledGateBlocksOnlyAutomaticWrites() {
+        AtomicBoolean enabled = new AtomicBoolean();
+        AtomicInteger writes = new AtomicInteger();
+        assertEquals("auto_disabled", AssignmentGate.run(lock, receipts, "auto", "agent",
+                () -> AssignmentGate.writeIfEnabled(false, enabled::get, () -> {
+                    writes.incrementAndGet();
+                    return "assigned";
+                })));
+        assertEquals(0, writes.get());
+        assertEquals("assigned", AssignmentGate.run(lock, receipts, "manual", "operator",
+                () -> AssignmentGate.writeIfEnabled(true, enabled::get, () -> {
+                    writes.incrementAndGet();
+                    return "assigned";
+                })));
+        assertEquals(1, writes.get());
+        assertTrue(records.get("auto").endsWith("|auto_disabled"));
+    }
+
+    @Test public void concurrentAutomaticCommandPreservesTheManualAssignment() throws Exception {
+        AtomicReference<String> assignee = new AtomicReference<>();
+        CountDownLatch manualOwnsLock = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            Future<String> manual = pool.submit(() -> AssignmentGate.run(lock, receipts, "manual", "owner", () -> {
+                assignee.set("ilya");
+                manualOwnsLock.countDown();
+                try {
+                    if (!release.await(5, TimeUnit.SECONDS)) throw new AssertionError("manual write did not resume");
+                } catch (InterruptedException error) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(error);
+                }
+                return "assigned";
+            }));
+            assertTrue(manualOwnsLock.await(5, TimeUnit.SECONDS));
+            Future<String> auto = pool.submit(() -> AssignmentGate.run(lock, receipts, "auto", "agent",
+                    () -> assignee.compareAndSet(null, "anna") ? "assigned" : "conflict"));
+            release.countDown();
+            assertEquals("assigned", manual.get(5, TimeUnit.SECONDS));
+            assertEquals("conflict", auto.get(5, TimeUnit.SECONDS));
+            assertEquals("ilya", assignee.get());
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
 }
