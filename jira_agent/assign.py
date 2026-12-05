@@ -1,0 +1,203 @@
+"""One scheduled pass over a Jira queue, using an LLM and conditional writes."""
+
+import argparse
+import json
+import os
+import sqlite3
+import sys
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from time import monotonic
+from uuid import uuid4
+
+from .jira_read import Budget, ISSUE_KEY, JiraError, JiraReader
+from .llm import AssignmentModel, LLMError
+from .pilot import Pilot, Settings, Snapshot
+from .router import manual
+
+
+class AssignmentWorker:
+    def __init__(self, pilot, model, actor_token, database):
+        self.pilot = pilot
+        self.settings = pilot.settings
+        self.reader = pilot.reader
+        self.model = model
+        self.token = actor_token
+        self.db = database
+        self.scope = self.settings.base_url + "|" + self.settings.project
+        with database:
+            database.execute("""CREATE TABLE IF NOT EXISTS operations (
+                scope TEXT, issue TEXT, version TEXT, candidate TEXT, op TEXT, state TEXT,
+                PRIMARY KEY(scope, issue, version))""")
+            database.execute("""CREATE TABLE IF NOT EXISTS cursors
+                (scope TEXT PRIMARY KEY, last_key TEXT NOT NULL)""")
+
+    def budget(self):
+        return Budget(monotonic() + self.settings.deadline, self.settings.max_requests)
+
+    def inputs(self, key, budget):
+        settings, reader = self.settings, self.reader
+        reviewer = reader.identity(self.token, budget, group=settings.operator_group)
+        if (reviewer == settings.reader_key
+                or reader.identity(settings.reader_token, budget) != settings.reader_key
+                or not reader.read_only(settings.project, settings.reader_token, budget)):
+            return None, "reader_permissions"
+        issue = reader.issue(key, self.token, budget)
+        if ((issue.project, issue.issue_type, issue.status_id) !=
+                (settings.project, settings.issue_type, settings.open_status) or not issue.unassigned):
+            return None, "already_handled"
+        if reader.issue(key, settings.reader_token, budget) != issue:
+            return None, "issue_changed"
+        snap = self.pilot.snapshot
+        if not (snap.starts < issue.created <= snap.through <= snap.published <= self.pilot.clock()
+                <= snap.through + timedelta(seconds=settings.snapshot_age)):
+            return None, "history_incomplete"
+        sources = [s for s in snap.records if s.id != issue.id and s.completion.confirmed < issue.created]
+        eligible = self.pilot._eligibility(key, sources, budget)
+        workers = sorted(worker for worker, login in eligible.items() if login)
+        aliases = {worker: f"C{i}" for i, worker in enumerate(workers, 1)}
+        candidates = {alias: [] for alias in aliases.values()}
+        for index, source in enumerate(sources, 1):
+            work = source.completion
+            if work.worker in aliases:
+                if not self.pilot._source_visible(source, self.token, budget):
+                    return None, "evidence_restricted"
+                candidates[aliases[work.worker]].append({
+                    "id": f"S{index}", "label": list(work.label),
+                    "completed_at": work.at.isoformat(),
+                })
+        if not candidates:
+            return None, "no_confirmed_experience"
+        return (issue, candidates, {alias: worker for worker, alias in aliases.items()}), None
+
+    def reconcile(self, key, candidate, op, receipt=None):
+        budget = self.budget()
+        if receipt is None:
+            receipt = self.reader.assignment_operation(self.token, budget, action="status",
+                                                       issue=key, operation=op)
+        status = receipt.get("status") if isinstance(receipt, dict) else None
+        if status == "assigned":
+            observed = self.reader._get("issue/" + key, self.token, budget, fields="assignee")
+            if observed["key"] != key:
+                return {"status": "unknown", "operation": op}
+            assignee = observed["fields"]["assignee"] or {}
+            if not isinstance(assignee, dict):
+                return {"status": "unknown", "operation": op}
+            status = "assigned" if assignee.get("key") == candidate else "human_override"
+        if status not in {"assigned", "conflict", "denied", "human_override"}:
+            return {"status": "unknown", "operation": op}
+        with self.db:
+            self.db.execute("UPDATE operations SET state=? WHERE scope=? AND op=?",
+                            (status, self.scope, op))
+        return {"status": status, "operation": op, "candidate": candidate}
+
+    def process(self, key):
+        if self.settings.mode() != "auto":
+            return manual("pilot_disabled")
+        state = self.db.execute("SELECT candidate,op FROM operations "
+                                "WHERE scope=? AND issue=? AND state='pending'", (self.scope, key)).fetchone()
+        if state:
+            return self.reconcile(key, *state)
+        before, reason = self.inputs(key, self.budget())
+        if reason:
+            return manual(reason)
+        issue, candidates, workers = before
+        version = str((issue.updated - datetime(1970, 1, 1, tzinfo=timezone.utc)) // timedelta(milliseconds=1))
+        existing = self.db.execute("SELECT state FROM operations WHERE scope=? AND issue=? AND version=?",
+                                   (self.scope, key, version)).fetchone()
+        if existing:
+            # The issue was read as unassigned. Never report an earlier assignment as current.
+            return manual("previous_operation_" + existing[0])
+        if self.settings.mode() != "auto":
+            return manual("pilot_disabled")
+        choice = self.model.choose(issue.text, candidates)
+        if choice is None:
+            return manual("llm_manual")
+        after, reason = self.inputs(key, self.budget())
+        if reason or before != after:
+            return manual(reason or "issue_changed")
+        if self.settings.mode() != "auto":
+            return manual("pilot_disabled")
+        worker = workers[choice["candidate"]]
+        op = str(uuid4())
+        with self.db:
+            inserted = self.db.execute("INSERT OR IGNORE INTO operations VALUES(?,?,?,?,?, 'pending')",
+                                       (self.scope, key, version, worker, op)).rowcount
+        if not inserted:
+            return {"status": "in_progress"}
+        try:
+            receipt = self.reader.assignment_operation(self.token, self.budget(), action="assign", issue=key,
+                                                       candidate=worker, version=version, operation=op)
+            return self.reconcile(key, worker, op, receipt)
+        except (JiraError, KeyError, TypeError, ValueError):
+            return {"status": "unknown", "operation": op}
+
+    def once(self):
+        if self.settings.mode() != "auto":
+            return [{"status": "off"}]
+        results = []
+        pending = self.db.execute("SELECT issue,candidate,op FROM operations "
+                                  "WHERE scope=? AND state='pending'", (self.scope,)).fetchall()
+        for key, worker, op in pending:
+            try:
+                result = self.reconcile(key, worker, op)
+            except (JiraError, ValueError, KeyError, TypeError):
+                result = {"status": "unknown", "operation": op}
+            results.append(dict(result, issue=key))
+        cursor = self.db.execute("SELECT last_key FROM cursors WHERE scope=?", (self.scope,)).fetchone()
+        last = cursor[0] if cursor else ""
+        settings = self.settings
+        query = (f'project="{settings.project}" AND issuetype={settings.issue_type} '
+                 f'AND status={settings.open_status} AND assignee IS EMPTY')
+        if last:
+            if not ISSUE_KEY.fullmatch(last):
+                raise ValueError("Invalid queue cursor")
+            query += f' AND key > "{last}"'
+        page = self.reader._get("search", settings.reader_token, self.budget(),
+                                jql=query + " ORDER BY key ASC", fields="key", maxResults=25)
+        keys = [row["key"] for row in page["issues"]]
+        for key in keys:
+            if not ISSUE_KEY.fullmatch(key) or not key.startswith(settings.project + "-"):
+                raise ValueError("Invalid queue result")
+            try:
+                result = self.process(key)
+            except LLMError as error:
+                result = manual(error.reason)
+            except (JiraError, ValueError, KeyError, TypeError):
+                result = manual("jira_unavailable")
+            results.append(dict(result, issue=key))
+            with self.db:
+                self.db.execute("INSERT OR REPLACE INTO cursors VALUES(?,?)", (self.scope, key))
+        if not keys:
+            with self.db:
+                self.db.execute("DELETE FROM cursors WHERE scope=?", (self.scope,))
+        return results
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--once", required=True, action="store_true")
+    parser.add_argument("--env-file", help="LLM connection settings")
+    args = parser.parse_args(argv)
+    try:
+        settings = Settings.from_environment(os.environ)
+        if settings.mode() != "auto":
+            print('{"status":"off"}')
+            return 0
+        pilot = Pilot(settings, Snapshot.load(settings), JiraReader(settings.base_url, settings.completion_field))
+        model = AssignmentModel.from_environment(args.env_file)
+        state_path = Path(os.environ["JIRA_ASSIGN_STATE_DB"])
+        if not state_path.is_absolute():
+            raise ValueError("An absolute persistent state path is required")
+        with closing(sqlite3.connect(state_path)) as database:
+            worker = AssignmentWorker(pilot, model, os.environ["JIRA_ASSIGN_AGENT_TOKEN"], database)
+            print(json.dumps(worker.once(), ensure_ascii=False))
+    except (OSError, sqlite3.Error, JiraError, KeyError, ValueError, TypeError):
+        print("Assignment run failed: check configuration, storage and Jira connectivity", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from .router import completed_work
 
 
-PROJECT = "EDU"
+PROJECT = "DEMO"
 READERS = {"router", "manager"}
 
 

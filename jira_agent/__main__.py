@@ -1,4 +1,4 @@
-"""Run from the root of the extracted Jira agent project."""
+"""Command-line tools for Jira routing and local verification."""
 import argparse
 import json
 import sys
@@ -85,8 +85,8 @@ def _chat(client):
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Демонстрация Jira-агента на синтетических данных")
     parser.add_argument("--json", action="store_true", help="полный протокол в JSON")
-    parser.add_argument("--preview", metavar="EDU-001",
-                        help="предложение по одной учебной заявке в режиме чтения")
+    parser.add_argument("--preview", metavar="КЛЮЧ",
+                        help="предложение по одной синтетической заявке в режиме чтения")
     parser.add_argument("--llm", action="store_true", help="проверить классификацию в режиме --preview через LLM")
     text_mode = parser.add_mutually_exclusive_group()
     text_mode.add_argument("--ask", metavar="ТЕКСТ", help="запрос к LLM. Передайте «-» для чтения из stdin")
@@ -117,9 +117,10 @@ def main(argv=None):
         with closing(MockJira(":memory:", data)) as jira:
             router = Router(jira, LocalModel())
             try:
-                proposal = router.propose(args.preview)
+                issue = jira.issue(args.preview)
+                proposal = router.propose_snapshot(issue)
             except (KeyError, PermissionError):
-                parser.error("Заявка отсутствует в учебной очереди")
+                parser.error("Заявка отсутствует в синтетическом наборе")
             result = {"mode": "synthetic_read_only", "key": args.preview}
             if args.llm:
                 from .llm import LLMClassifier
@@ -127,7 +128,7 @@ def main(argv=None):
                 result.update(mode="synthetic_llm_read_only", llm="not_needed")
                 if proposal["status"] == "prepared":
                     verifier = _configured_client(LLMClassifier, args.env_file, parser)
-                    reason = verifier.confirm(jira.issue(args.preview)["text"], tuple(proposal["label"]))
+                    reason = verifier.confirm(issue["text"], tuple(proposal["label"]))
                     result["llm"] = reason or "confirmed"
                     if reason is not None:
                         proposal = manual(reason)
@@ -147,16 +148,16 @@ def main(argv=None):
                          ensure_ascii=False, indent=2))
     else:
         names = {p["id"]: p["name"] for p in data["people"]}
-        case = demo["EDU-001"]
-        print(f"Учебная Jira · локальная модель {MODEL_VERSION}\n")
-        print(f"EDU-001 → {names.get(case['assignee'], case['assignee'])}. "
+        case = demo["DEMO-001"]
+        print(f"Локальная демонстрация Jira · модель {MODEL_VERSION}\n")
+        print(f"DEMO-001 → {names.get(case['assignee'], case['assignee'])}. "
               f"Вызовов назначения: {case['attempts']}.")
         for who, refs in case["decision"].get("sources_by_employee", {}).items():
             evidence = ", ".join(f"{key} / {log}" for key, log in refs)
             print(f"  {names[who]} — {len(refs)}: {evidence}")
-        second = demo["EDU-002"]
+        second = demo["DEMO-002"]
         after = second["after_human_and_replay"]
-        print(f"EDU-002 → ручной разбор. До выбора дежурного: "
+        print(f"DEMO-002 → ручной разбор. До выбора дежурного: "
               f"{second['before_human']['attempts']} вызовов назначения. "
               f"После выбора и перезапуска: {names.get(after['assignee'], after['assignee'])}, "
               f"действий человека: {len(after['effects'])}, вызовов агента: {after['attempts']}.")

@@ -11,10 +11,10 @@ from .model import LocalModel
 from .router import Dispatcher, Router
 
 
-ISSUE = "EDU-001"
-SOURCE = "EDU-101"
-WORKLOG = "EDU-101-W1"
-INDEPENDENT = ("EDU-102", "EDU-102-W1")
+ISSUE = "DEMO-001"
+SOURCE = "DEMO-101"
+WORKLOG = "DEMO-101-W1"
+INDEPENDENT = ("DEMO-102", "DEMO-102-W1")
 ANNA_ASSIGNED = [{"actor": "agent", "employee": "anna"}]
 
 
@@ -154,7 +154,7 @@ def _restart(dataset, path):
 
 
 def run_probes(dataset):
-    """Run the scenarios on disposable copies of the packaged synthetic EDU data."""
+    """Run the scenarios on disposable copies of the packaged synthetic DEMO data."""
     with TemporaryDirectory(prefix="jira-probes-") as directory:
         root = Path(directory)
         return [

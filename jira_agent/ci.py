@@ -1,4 +1,4 @@
-"""Offline checks for the Jira routing prototype. Run from the repository root."""
+"""Offline checks for the Jira routing pilot. Run from the repository root."""
 
 import ast
 import os
@@ -13,13 +13,20 @@ ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = ROOT / "jira_agent"
 CONTRACT_TEST = "jira_agent.test_router.RouterTests.test_partial_history_zero_writes"
 CONTRACT_MESSAGE = "EARS-INCOMPLETE-ZERO-WRITES"
+CONTRACT_FILES = ("__init__.py", "gateway.py", "model.py", "router.py", "test_router.py")
+CHILD_ENV = {"PATH", "SYSTEMROOT", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL"}
 
-# The pilot runtime reads local fixtures and writes its local store. A network
-# client, process launcher or executable deserializer changes this boundary.
+# Review new runtime network access explicitly. Existing network imports are
+# limited to the adapters and the local WSGI entry point.
 NETWORK_OR_PROCESS_MODULES = {
     "aiohttp", "ctypes", "ftplib", "grpc", "http.client", "http.server", "httpx",
     "multiprocessing", "requests", "smtplib", "socket", "ssl", "subprocess",
-    "urllib.request", "urllib3", "websocket", "websockets", "xmlrpc.client",
+    "urllib.request", "urllib3", "websocket", "websockets", "wsgiref.simple_server", "xmlrpc.client",
+}
+NETWORK_EXCEPTIONS = {
+    "llm.py": {"http.client"},
+    "jira_read.py": {"http.client"},
+    "pilot.py": {"wsgiref.simple_server.WSGIRequestHandler", "wsgiref.simple_server.make_server"},
 }
 UNSAFE_CALLS = {
     "asyncio.create_subprocess_exec", "asyncio.create_subprocess_shell",
@@ -65,7 +72,8 @@ def check_runtime_sources():
                     aliases[entry.asname or entry.name] = name
                 else:
                     continue
-                if _blocked_module(name) and (path, name) != (PACKAGE / "llm.py", "http.client"):
+                allowed = NETWORK_EXCEPTIONS.get(path.relative_to(PACKAGE).as_posix(), ())
+                if _blocked_module(name) and name not in allowed:
                     findings.append((path, node.lineno, name))
         for node in ast.walk(tree):
             if isinstance(node, ast.Call):
@@ -79,8 +87,7 @@ def check_runtime_sources():
 
 
 def _python(args, cwd, required=True):
-    env = {name: os.environ[name] for name in os.environ
-           if name.upper() != "PYTHONPATH" and not name.upper().startswith(("LLM_", "JIRA_LLM_"))}
+    env = {name: os.environ[name] for name in os.environ if name.upper() in CHILD_ENV}
     env["PYTHONNOUSERSITE"] = "1"
     completed = subprocess.run(
         [sys.executable, "-B", *args], cwd=cwd, env=env, text=True,
@@ -104,8 +111,9 @@ def check_mutation():
     with tempfile.TemporaryDirectory(prefix="jira-ci-mutation-") as directory:
         checkout = Path(directory)
         package = checkout / PACKAGE.name
-        shutil.copytree(PACKAGE, package, ignore=shutil.ignore_patterns(
-            "__pycache__", "*.pyc", ".env", ".env.*", "*.env", "*.env.*"))
+        package.mkdir()
+        for name in CONTRACT_FILES:
+            shutil.copyfile(PACKAGE / name, package / name)
         router = package / "router.py"
         source = router.read_text(encoding="utf-8")
         mutated, count = guard.subn(r"\1except HistoryIncomplete:\n\2pass  # controlled mutation", source)

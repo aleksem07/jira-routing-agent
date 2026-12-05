@@ -56,8 +56,8 @@ class CorpusTests(unittest.TestCase):
         self.assertEqual(len(set(history)), len(history))
         self.assertTrue(set(history).isdisjoint(cases))
         self.assertEqual(set(dataset), {"people", "issues", "history"})
-        self.assertEqual(answers["EDU-001"], "anna")
-        self.assertIsNone(answers["EDU-002"])
+        self.assertEqual(answers["DEMO-001"], "anna")
+        self.assertIsNone(answers["DEMO-002"])
         self.assertEqual(dataset["issues"][1]["fail_page"], 1)
 
 

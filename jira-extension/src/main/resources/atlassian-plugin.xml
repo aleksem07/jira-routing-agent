@@ -1,0 +1,7 @@
+<atlassian-plugin key="local.routing.assignment" name="Jira Routing Assignment" plugins-version="2">
+  <plugin-info><description>Conditional assignment of routing queue issues</description><version>1.0.0</version><vendor name="Jira Routing"/></plugin-info>
+  <servlet key="assignment" name="Conditional assignment" class="routing.AssignmentServlet"><url-pattern>/jira-routing/assignment</url-pattern></servlet>
+  <web-item key="assign-manually" section="operations-top-level" weight="90">
+    <label>Назначить исполнителя очереди</label><link>/plugins/servlet/jira-routing/assignment?issue=$issue.key</link>
+  </web-item>
+</atlassian-plugin>
