@@ -13,8 +13,10 @@ from urllib.parse import parse_qs, urlsplit
 
 from .__main__ import main
 from .chat_data import ChatData
+from .demo_chat import DemoChatData
 from .jira_read import JiraAccessDenied, JiraReader
 from .journal import prepare_journal
+from .llm import CompletionTruncated, LLMError
 from .task_chat import Clarify, TaskChat
 from .test_assign import decision, scenario
 from .test_pilot import FIELD, KEY, ORIGIN, REVIEWER, Wire, issue, snapshot
@@ -125,6 +127,35 @@ class ChatTests(unittest.TestCase):
         self.assertEqual(model.complete.call_count, 8)
         self.assertNotIn(REVIEWER, text)
 
+    def test_console_distinguishes_truncated_plan_and_composition(self):
+        output = io.StringIO()
+        settings = {"LLM_BASE_URL": "http://127.0.0.1:8000/v1", "LLM_MODEL": "synthetic-model"}
+        truncated = json.dumps({
+            "choices": [{"finish_reason": "length", "message": {"content": "неполный ответ"}}],
+        }).encode()
+        plan = json.dumps({
+            "choices": [{"finish_reason": "stop",
+                         "message": {"content": '{"view":"detail","ref":"DEMO-001"}'}}],
+        }).encode()
+
+        with patch.dict(os.environ, settings, clear=True), redirect_stdout(output), \
+                patch("jira_agent.llm.http.client.HTTPConnection") as gateway, \
+                patch("builtins.input", side_effect=["Почему DEMO-002?", "Почему DEMO-001?", "/exit"]):
+            connection = gateway.return_value
+            response = connection.getresponse.return_value.__enter__.return_value
+            response.status = 200
+            response.read.side_effect = [truncated, plan, truncated]
+
+            self.assertEqual(main(["--jira-chat"]), 0)
+
+        text = output.getvalue()
+        self.assertEqual(text.count("Модель исчерпала лимит токенов"), 1)
+        self.assertNotIn("[1] DEMO-002", text)
+        self.assertNotIn("неполный ответ", text)
+        self.assertIn("[1] DEMO-001", text)
+        self.assertIn("Подтверждённая работа DEMO-101", text)
+        self.assertEqual(connection.request.call_count, 3)
+
     def test_report_without_chat_does_not_prompt_or_call_the_llm(self):
         for args in ([], ["--env-file", "missing-settings"]):
             output = io.StringIO()
@@ -143,6 +174,44 @@ class ChatTests(unittest.TestCase):
         self.assertIn("Дежурство", chat.reply("Почему DEMO-4?"))
         self.assertEqual(self.wire.searches, [0, 2, 0, 2])
         self.assertEqual([path.split("/")[-1] for _, path, _, _ in self.wire.calls], ["DEMO-2", "DEMO-4"])
+
+    def test_explicit_issue_key_takes_priority_over_previous_number(self):
+        model = scripted_model([("detail", "DEMO-001"), ("detail", 1), ("detail", 1)])
+        chat = TaskChat(DemoChatData(), model)
+        self.assertIn("[1] DEMO-001", chat.reply("Почему DEMO-001?"))
+
+        reply = chat.reply("Почему demo-002?")
+        self.assertIn("[1] DEMO-002", reply)
+        self.assertNotIn("DEMO-001", reply)
+        self.assertIn("[1] DEMO-002", chat.reply("Почему первая?"))
+
+    def test_ambiguous_or_out_of_scope_keys_do_not_fall_back_to_previous_issue(self):
+        model = scripted_model([("detail", "DEMO-1"), ("detail", 1), ("detail", 1)])
+        chat = TaskChat(self.data, model)
+        chat.reply("Почему DEMO-1?")
+        self.wire.calls.clear()
+
+        for question in ("Почему DEMO-2 и DEMO-3?", "Почему OTHER-1?"):
+            with self.subTest(question=question), self.assertRaises(Clarify):
+                chat.reply(question)
+        self.assertEqual(self.wire.calls, [])
+
+    def test_composition_failure_preserves_local_report_and_followup(self):
+        data = DemoChatData()
+        question = "Почему DEMO-001?"
+        plan = '{"view":"detail","ref":"DEMO-001"}'
+        baseline = Mock()
+        baseline.complete.side_effect = [plan, "{}"]
+        expected = TaskChat(data, baseline).reply(question)
+
+        for failure in (CompletionTruncated(), LLMError("llm_unavailable"), "not JSON"):
+            with self.subTest(failure=failure):
+                model = Mock()
+                model.complete.side_effect = [plan, failure, '{"view":"detail","ref":1}', "{}"]
+                chat = TaskChat(data, model)
+                self.assertEqual(chat.reply(question), expected)
+                self.assertEqual(model.complete.call_count, 2)
+                self.assertEqual(chat.reply("Почему первая?"), expected)
 
     def test_partial_summary_and_model_invented_fact(self):
         for partial in (True, False):
