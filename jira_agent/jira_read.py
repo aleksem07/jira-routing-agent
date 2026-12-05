@@ -244,6 +244,15 @@ class JiraReader:
         except (AttributeError, KeyError, TypeError):
             raise JiraUnavailable from None
 
+    def can_assign(self, issue_key, token, budget):
+        if not ISSUE_KEY.fullmatch(issue_key):
+            raise JiraAccessDenied
+        result = self._get("mypermissions", token, budget, issueKey=issue_key)
+        try:
+            return result["permissions"]["ASSIGN_ISSUES"]["havePermission"] is True
+        except (KeyError, TypeError):
+            raise JiraUnavailable from None
+
     def issue(self, key, token, budget, *, history=False):
         if not ISSUE_KEY.fullmatch(key):
             raise JiraAccessDenied

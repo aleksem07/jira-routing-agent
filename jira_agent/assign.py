@@ -8,9 +8,10 @@ import sys
 from contextlib import closing
 from datetime import datetime, timezone
 from getpass import getpass
+from math import ceil
 from pathlib import Path
 from threading import Event
-from time import monotonic
+from time import monotonic, time
 from uuid import UUID, uuid4
 
 from .jira_read import (
@@ -23,6 +24,8 @@ from .router import manual
 
 
 MAX_RECEIPTS_PER_PASS = 25
+MAX_ASSIGNMENT_MODEL_CALLS = 20
+MODEL_WINDOW_SECONDS = 60
 REVIEW_OUTCOMES = ("assigned", "not_applied", "human_override")
 
 
@@ -69,6 +72,9 @@ def resolve_unknown(settings, reader, database, token, op, outcome, reason):
                            "WHERE scope=? AND op=? AND state='pending'", (scope, op)).fetchone()
     if row is None:
         raise ResolutionError("No pending operation in the configured queue")
+    prepare_journal(database)
+    if database.execute("SELECT 1 FROM mcp_assignments WHERE scope=? AND op=?", (scope, op)).fetchone():
+        raise ResolutionError("Review this operation with /jira-route-resolve in Hermes")
     key, candidate, version = row
     if not ISSUE_KEY.fullmatch(key) or not key.startswith(settings.project + "-"):
         raise ResolutionError("The operation refers to an issue outside the configured project")
@@ -100,7 +106,7 @@ def resolve_unknown(settings, reader, database, token, op, outcome, reason):
 
 
 class AssignmentWorker:
-    def __init__(self, pilot, model, actor_token, database):
+    def __init__(self, pilot, model, actor_token, database, *, mcp=None):
         self.pilot = pilot
         self.settings = pilot.settings
         self.reader = pilot.reader
@@ -108,6 +114,7 @@ class AssignmentWorker:
         self.jira_calls = DeadlineRunner("jira-assignment-rest")
         self.token = actor_token
         self.db = database
+        self.mcp = mcp
         self.scope = self.settings.base_url + "|" + self.settings.project
         with database:
             prepare_journal(database)
@@ -121,6 +128,19 @@ class AssignmentWorker:
     def budget(self):
         return Budget(monotonic() + self.settings.deadline, self.settings.max_requests, self.jira_calls)
 
+    def reserve_model_call(self, budget):
+        with self.db:
+            # Serialize quota reservations across workers using this journal.
+            self.db.execute("BEGIN IMMEDIATE")
+            budget.check()
+            now = time()
+            self.db.execute("DELETE FROM assignment_model_calls WHERE started_at <= ?", (now - MODEL_WINDOW_SECONDS,))
+            count, oldest = self.db.execute("SELECT COUNT(*), MIN(started_at) FROM assignment_model_calls").fetchone()
+            if count >= MAX_ASSIGNMENT_MODEL_CALLS:
+                return ceil(oldest + MODEL_WINDOW_SECONDS - now)
+            self.db.execute("INSERT INTO assignment_model_calls VALUES (?)", (now,))
+        return None
+
     def inputs(self, key, budget):
         settings, reader = self.settings, self.reader
         reviewer = reader.identity(self.token, budget, group=settings.operator_group)
@@ -128,6 +148,8 @@ class AssignmentWorker:
                 or reader.identity(settings.reader_token, budget) != settings.reader_key
                 or not reader.read_only(settings.project, settings.reader_token, budget)):
             return None, "reader_permissions"
+        if self.mcp is not None and (reviewer != self.mcp.actor or not reader.can_assign(key, self.token, budget)):
+            return None, "assign_permission"
         issue = reader.issue(key, self.token, budget)
         if ((issue.project, issue.issue_type, issue.status_id) !=
                 (settings.project, settings.issue_type, settings.open_status) or not issue.unassigned):
@@ -174,6 +196,8 @@ class AssignmentWorker:
             assignee = observed["fields"]["assignee"] or {}
             if not isinstance(assignee, dict):
                 return {"status": "unknown", "operation": op}
+            if self.mcp is not None and assignee.get("key") != candidate:
+                return {"status": "unknown", "operation": op, "reason": "assignee_unconfirmed"}
             status = "assigned" if assignee.get("key") == candidate else "human_override"
         if status not in {"assigned", "conflict", "denied", "human_override", "not_applied", "auto_disabled"}:
             return {"status": "unknown", "operation": op}
@@ -213,6 +237,7 @@ class AssignmentWorker:
                     if removed:
                         self.db.execute("DELETE FROM decision_sources WHERE scope=? AND op=?",
                                         (self.scope, unsent_op))
+                        self.db.execute("DELETE FROM mcp_assignments WHERE scope=? AND op=?", (self.scope, unsent_op))
                 self.db.execute("INSERT OR REPLACE INTO manual_reviews VALUES(?,?,?,?)",
                                 (self.scope, key, version, reason))
             return manual(reason)
@@ -228,6 +253,9 @@ class AssignmentWorker:
             label, candidates, workers, references = before
             if self.settings.mode() != "auto":
                 return manual("pilot_disabled")
+            retry_after = self.reserve_model_call(budget)
+            if retry_after is not None:
+                return {"status": "deferred", "reason": "llm_rate_limit", "retry_after_seconds": retry_after}
             choice = self.selection.choose(label, candidates, budget)
             if choice is None:
                 return handoff("llm_manual")
@@ -249,8 +277,6 @@ class AssignmentWorker:
             return manual("pilot_disabled")
         worker = workers[choice["candidate"]]
         selected = [references[ref] for ref in choice["sources"]]
-        proofs = sorted(":".join((src.key, src.id, jira_version(src.updated), digest))
-                        for src, digest in selected)
         op = str(uuid4())
         with self.db:
             inserted = self.db.execute(
@@ -260,6 +286,8 @@ class AssignmentWorker:
                 (self.scope, key, version, worker, op, self.scope, key)).rowcount
             if not inserted:
                 return {"status": "in_progress"}
+            if self.mcp is not None:
+                self.db.execute("INSERT INTO mcp_assignments VALUES(?,?,?)", (self.scope, op, self.mcp.actor))
             self.db.execute("DELETE FROM manual_reviews WHERE scope=? AND issue=? AND version=?",
                             (self.scope, key, version))
             for source, _ in selected:
@@ -270,9 +298,25 @@ class AssignmentWorker:
             return handoff("pilot_disabled", unsent_op=op)
         dispatched = Event()
         try:
-            receipt = self.reader.assignment_operation(self.token, budget, action="assign", issue=key,
-                                                       candidate=worker, version=version, operation=op,
-                                                       label="_".join(label), evidence=proofs, on_dispatch=dispatched.set)
+            if self.mcp is not None:
+                # Resolve the current Jira login and read the target last, after verifying the evidence.
+                login = self.reader.eligible(key, worker, self.settings.candidate_group,
+                                             self.settings.reader_token, budget)
+                if not login or not self.reader.can_assign(key, self.token, budget):
+                    return handoff("assign_permission", unsent_op=op)
+                if self.reader.issue(key, self.token, budget) != issue:
+                    return handoff("issue_changed", unsent_op=op)
+                if self.settings.mode() != "auto":
+                    return handoff("pilot_disabled", unsent_op=op)
+                budget.require(2)
+                self.mcp.assign(key, login, budget, on_dispatch=dispatched.set)
+                receipt = {"status": "assigned"}
+            else:
+                proofs = sorted(":".join((src.key, src.id, jira_version(src.updated), digest))
+                                for src, digest in selected)
+                receipt = self.reader.assignment_operation(
+                    self.token, budget, action="assign", issue=key, candidate=worker, version=version,
+                    operation=op, label="_".join(label), evidence=proofs, on_dispatch=dispatched.set)
             return self.reconcile(key, worker, op, budget, receipt)
         except DeadlineExceeded:
             reason = "jira_budget_exhausted"
@@ -283,6 +327,10 @@ class AssignmentWorker:
         return handoff(reason, unsent_op=op)
 
     def check_pending(self, key, worker, op, budget):
+        mcp_operation = self.db.execute("SELECT 1 FROM mcp_assignments WHERE scope=? AND op=?",
+                                        (self.scope, op)).fetchone()
+        if mcp_operation or self.mcp is not None:
+            return {"status": "unknown", "operation": op, "reason": "manual_review_required"}
         try:
             return self.reconcile(key, worker, op, budget)
         except DeadlineExceeded:
@@ -321,8 +369,10 @@ class AssignmentWorker:
                 raise ValueError("Invalid queue cursor")
             query += f' AND key > "{last}"'
         page = self.reader._get("search", settings.reader_token, self.budget(),
-                                jql=query + " ORDER BY key ASC", fields="key", maxResults=25)
+                                jql=query + " ORDER BY key ASC", fields="key", maxResults=MAX_ASSIGNMENT_MODEL_CALLS)
         keys = [row["key"] for row in page["issues"]]
+        if len(keys) > MAX_ASSIGNMENT_MODEL_CALLS or len(set(keys)) != len(keys):
+            raise ValueError("Invalid queue page")
         for key in keys:
             if not ISSUE_KEY.fullmatch(key) or not key.startswith(settings.project + "-"):
                 raise ValueError("Invalid queue result")
@@ -334,6 +384,8 @@ class AssignmentWorker:
                 except (JiraError, ValueError, KeyError, TypeError):
                     result = manual("jira_unavailable")
                 results.append(dict(result, issue=key))
+                if result["status"] == "deferred":
+                    break
             with self.db:
                 self.db.execute("INSERT OR REPLACE INTO cursors VALUES(?,?)", (self.scope, key))
         if not keys:

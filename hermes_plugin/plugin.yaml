@@ -1,0 +1,5 @@
+name: jira-routing
+description: Run and review Jira queue assignments in a local Hermes session.
+version: 1.0.0
+python_dependencies:
+  - "mcp>=1.26,<2"
