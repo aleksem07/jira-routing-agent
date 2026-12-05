@@ -1,4 +1,4 @@
-"""Bounded, GET-only Jira Data Center adapter for the recommendation pilot."""
+"""Bounded Jira Data Center reads and conditional assignment servlet requests."""
 
 from __future__ import annotations
 
@@ -8,6 +8,8 @@ import re
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from queue import Empty, Queue
+from threading import Thread
 from time import monotonic
 from urllib.parse import urlencode, urlsplit
 
@@ -37,10 +39,44 @@ class DeadlineExceeded(JiraError):
     pass
 
 
+class DeadlineRunner:
+    """Bound a caller's wait and keep the transport slot while an expired call unwinds."""
+
+    def __init__(self, name):
+        self.name = name
+        self.thread = None
+
+    def run(self, budget, call, *, busy):
+        budget.check()
+        if self.thread is not None and self.thread.is_alive():
+            raise busy
+        result = Queue(maxsize=1)
+
+        def request():
+            try:
+                value = call()
+            except Exception as error:
+                value = error
+            result.put(value)
+
+        self.thread = Thread(target=request, name=self.name, daemon=True)
+        self.thread.start()
+        try:
+            value = result.get(timeout=budget.check())
+        except Empty:
+            raise DeadlineExceeded from None
+        self.thread.join(timeout=budget.check())
+        budget.check()
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+
 class Budget:
-    def __init__(self, deadline, max_requests):
+    def __init__(self, deadline, max_requests, runner=None):
         self.deadline = deadline
         self.remaining = max_requests
+        self.runner = runner
 
     def check(self):
         seconds = self.deadline - monotonic()
@@ -49,11 +85,15 @@ class Budget:
         return seconds
 
     def take(self):
-        seconds = self.check()
-        if self.remaining == 0:
-            raise DeadlineExceeded
+        seconds = self.require(1)
         self.remaining -= 1
         return min(3.0, seconds)
+
+    def require(self, requests):
+        seconds = self.check()
+        if self.remaining < requests:
+            raise DeadlineExceeded
+        return seconds
 
 
 def timestamp(value):
@@ -118,18 +158,25 @@ class JiraReader:
             path += "?" + urlencode(parameters)
         return self._request("GET", path, token, budget)
 
-    def assignment_operation(self, token, budget, **fields):
+    def assignment_operation(self, token, budget, *, on_dispatch=None, **fields):
         """The only write destination is the conditional assignment servlet."""
         return self._request("POST", self.path + "/plugins/servlet/jira-routing/assignment",
-                             token, budget, urlencode(fields, doseq=True))
+                             token, budget, urlencode(fields, doseq=True), on_dispatch)
 
     def connection(self, timeout):
         return http.client.HTTPSConnection(self.host, self.port, timeout=timeout)
 
-    def _request(self, method, path, token, budget, body=None):
+    def _request(self, method, path, token, budget, body=None, on_dispatch=None):
         if not TOKEN.fullmatch(token):
             raise JiraAccessDenied
         seconds = budget.take()
+        if budget.runner is not None:
+            return budget.runner.run(
+                budget, lambda: self._exchange(method, path, token, budget, body, seconds, on_dispatch),
+                busy=JiraUnavailable())
+        return self._exchange(method, path, token, budget, body, seconds, on_dispatch)
+
+    def _exchange(self, method, path, token, budget, body, seconds, on_dispatch):
         try:
             with closing(self.connection(seconds)) as connection:
                 headers = {"Authorization": "Bearer " + token, "Accept": "application/json",
@@ -137,6 +184,13 @@ class JiraReader:
                 if body is None:
                     connection.request(method, path, headers=headers)
                 else:
+                    if budget.runner is not None:
+                        connection.connect()
+                    # Mark conservatively before the deadline check so the caller can tell
+                    # that a request could have been sent when it stops waiting.
+                    if on_dispatch is not None:
+                        on_dispatch()
+                    budget.check()
                     headers.update({"Content-Type": "application/x-www-form-urlencoded",
                                     "X-Routing-Request": "1"})
                     connection.request(method, path, body=body, headers=headers)
@@ -151,6 +205,7 @@ class JiraReader:
                 raise JiraUnavailable
             return parse_json(raw)
         except (OSError, ValueError, RecursionError, http.client.HTTPException):
+            budget.check()
             raise JiraUnavailable from None
 
     def _has_group(self, user, group):
