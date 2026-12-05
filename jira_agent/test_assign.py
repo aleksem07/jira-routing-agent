@@ -189,6 +189,37 @@ class AssignmentTests(unittest.TestCase):
         self.addCleanup(mock.stop)
         self.reply = mock.start()
 
+    def test_pass_and_rolling_model_limit_preserve_cursor_after_restart(self):
+        with scenario(self.model) as (worker, wire):
+            self.reply.side_effect = [LLMError("llm_unavailable")] + ['{"decision":"manual"}'] * 20
+            for number in range(101, 121):
+                key = f"DEMO-{number}"
+                wire.issues[key] = issue(key, str(number))
+            with patch("jira_agent.assign.time", return_value=1000):
+                initial = worker.once()
+            self.assertEqual(len(initial), 20)
+            self.assertEqual(initial[0]["reason"], "llm_unavailable")
+            self.assertEqual(initial[-1]["issue"], "DEMO-119")
+            self.assertEqual(self.reply.call_count, 20)
+
+            path = worker.settings.mode_file.parent / "operations.sqlite"
+            with closing(sqlite3.connect(path)) as stored:
+                worker.db.backup(stored)
+            with closing(sqlite3.connect(path)) as stored:
+                restarted = AssignmentWorker(worker.pilot, self.model, OPERATOR, stored)
+                with patch("jira_agent.assign.time", return_value=1059.5):
+                    deferred, = restarted.once()
+                self.assertEqual(deferred, {"status": "deferred", "reason": "llm_rate_limit",
+                                            "retry_after_seconds": 1, "issue": "DEMO-120"})
+                self.assertEqual(self.reply.call_count, 20)
+                self.assertEqual(stored.execute("SELECT last_key FROM cursors").fetchone(), ("DEMO-119",))
+                self.assertIsNone(stored.execute("SELECT 1 FROM manual_reviews WHERE issue='DEMO-120'").fetchone())
+                with patch("jira_agent.assign.time", return_value=1060):
+                    resumed, = restarted.once()
+                self.assertEqual((resumed["status"], resumed["issue"]), ("manual", "DEMO-120"))
+                self.assertEqual(self.reply.call_count, 21)
+                self.assertEqual(wire.assignment_calls, [])
+
     def test_choice_controls_written_assignee(self):
         for number, who in [(1, "anna"), (2, "ilya")]:
             with self.subTest(who=who), scenario(self.model) as (worker, wire):
@@ -290,12 +321,14 @@ class AssignmentTests(unittest.TestCase):
                 key = f"DEMO-{number}"
                 wire.issues[key] = issue(key, str(number))
             self.reply.return_value = '{"decision":"manual"}'
-            first = worker.once()
-            second = worker.once()
-            self.assertEqual((len(first), len(second)), (25, 2))
+            with patch("jira_agent.assign.time", return_value=1000):
+                first = worker.once()
+            with patch("jira_agent.assign.time", return_value=1060):
+                second = worker.once()
+                self.assertEqual(worker.once(), [])
+                self.assertEqual(worker.once()[0]["issue"], KEY)
+            self.assertEqual((len(first), len(second)), (20, 7))
             self.assertEqual(second[-1]["issue"], "DEMO-45")
-            self.assertEqual(worker.once(), [])
-            self.assertEqual(worker.once()[0]["issue"], KEY)
             self.assertEqual(wire.writes, [])
 
     def test_revocation_during_llm_call_stops_write(self):
