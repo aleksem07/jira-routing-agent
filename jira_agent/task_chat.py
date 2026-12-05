@@ -17,6 +17,9 @@ class Clarify(Exception):
     pass
 
 
+# The synthetic queue uses keys with leading zeroes, such as DEMO-001.
+ISSUE_REFERENCE = re.compile(r"(?<![\w-])[A-Za-z][A-Za-z0-9_]{0,31}-[0-9]{1,16}(?![\w-])")
+
 HEADINGS = {
     "summary": ("Распределение незавершённых задач", "Кому поручены открытые задачи"),
     "person": ("Задачи выбранного исполнителя", "Что в работе у исполнителя"),
@@ -157,8 +160,11 @@ class Report:
         examples = {kind: [line for line in lines[:6] if len(line) <= 1200] for kind, lines in sections.items()}
         claims.extend(line for lines in examples.values() for line in lines if line not in claims)
         claims = [line for line in claims if len(line) <= 1200][:48]
-        answer = model_json(model, COMPOSE, {"question": question, "claims": claims,
-                                             "options": {k: HEADINGS[k] for k in sections}})
+        try:
+            answer = model_json(model, COMPOSE, {"question": question, "claims": claims,
+                                                 "options": {k: HEADINGS[k] for k in sections}})
+        except LLMError:
+            answer = {}
         choices = answer.get("headings")
         if isinstance(choices, dict):
             for kind in sections:
@@ -210,13 +216,17 @@ class TaskChat:
         return result
 
     def resolve_issue(self, question, ref):
+        keys = {key.upper() for key in ISSUE_REFERENCE.findall(question)}
+        if keys:
+            if len(keys) == 1:
+                key, = keys
+                if self.data.valid_key(key):
+                    return key
+            raise Clarify("Укажите один ключ задачи из текущей очереди.")
         if ref is None and len(self.keys) == 1:
             ref = 1
         if type(ref) is int and 1 <= ref <= len(self.keys):
             return self.keys[ref - 1]
-        if (isinstance(ref, str) and self.data.valid_key(ref)
-                and re.search(r"(?<![\w-])" + re.escape(ref) + r"(?![\w-])", question.upper())):
-            return ref
         raise Clarify("Уточните ключ задачи или её номер в предыдущем ответе.")
 
 
