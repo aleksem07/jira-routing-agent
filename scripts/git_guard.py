@@ -8,6 +8,11 @@ import sys
 from pathlib import Path
 
 PUBLIC_FILES = {
+    b"jira-extension/src/main/java/routing/AssignmentGate.java",
+    b"jira-extension/src/main/java/routing/AssignmentServlet.java",
+    b"jira-extension/src/main/resources/atlassian-plugin.xml",
+    b"jira-extension/src/test/java/routing/AssignmentGateTest.java",
+    b"jira-extension/pom.xml",
     b".gitignore", b"AGENTS.md", b"README.md", b"INTEGRATION.md", b"env.example",
     b".agents/skills/LICENSE",
     b".agents/skills/jira-performance-review/SKILL.md",

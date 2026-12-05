@@ -171,7 +171,10 @@ class Settings:
     def mode(self):
         try:
             with self.mode_file.open("rb") as stream:
-                return {b"shadow": "shadow", b"operator": "operator"}.get(stream.read(16).strip(), "off")
+                value = stream.read(17)
+                if len(value) > 16:
+                    return "off"
+                return {b"shadow": "shadow", b"operator": "operator", b"auto": "auto"}.get(value.strip(), "off")
         except OSError:
             return "off"
 

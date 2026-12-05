@@ -37,3 +37,17 @@
 !/jira_agent/data/dataset.json
 !/jira_agent/data/expected.json
 !/jira_agent/data/holdout.json
+!/jira-extension/
+!/jira-extension/src/
+!/jira-extension/src/main/
+!/jira-extension/src/main/java/
+!/jira-extension/src/main/java/routing/
+!/jira-extension/src/main/resources/
+!/jira-extension/src/test/
+!/jira-extension/src/test/java/
+!/jira-extension/src/test/java/routing/
+!/jira-extension/src/main/java/routing/AssignmentGate.java
+!/jira-extension/src/main/java/routing/AssignmentServlet.java
+!/jira-extension/src/main/resources/atlassian-plugin.xml
+!/jira-extension/src/test/java/routing/AssignmentGateTest.java
+!/jira-extension/pom.xml
