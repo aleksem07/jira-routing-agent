@@ -75,6 +75,38 @@ class EvaluationTests(unittest.TestCase):
             self.assertEqual(result["largest_worker_share"], 1)
         self.connect.assert_not_called()
 
+    def test_auto_compares_real_model_selection_with_local_ranking_without_jira(self):
+        first = self.data["cases"][0]
+        extra = {
+            "id": "ref-b",
+            "completion": {"worker": "ilya", "completed_at": "2026-12-01T08:00:00Z",
+                           "confirmed_at": "2026-12-01T09:00:00Z", "label": ["revoke", "vpn"]},
+        }
+        self.data["cases"] = [dict(first, history=[*first["history"], extra],
+                                  expected_sources=["ref-a", "ref-b"], acceptable_assignees=["ilya"]),
+                              self.data["cases"][-1]]
+        self.env["LLM_BASE_URL"] = "http://127.0.0.1:8000/v1"
+        choice = {"decision": "assign", "candidate": "C2", "sources": ["S2"]}
+        with patch("jira_agent.llm.http.client.HTTPConnection") as model:
+            connection = model.return_value
+            reply = connection.getresponse.return_value.__enter__.return_value
+            reply.status = 200
+            reply.read.return_value = json.dumps({
+                "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(choice)}}],
+            }).encode()
+            results = self.run_evaluation("--auto")
+            model.assert_called_once()
+            payload = json.loads(json.loads(connection.request.call_args.args[2])["messages"][1]["content"])
+        self.connect.assert_not_called()
+        self.assertEqual(payload, {"label": ["revoke", "vpn"], "candidates": {
+            "C1": [{"id": "S1", "completed_at": "2026-12-01T10:00:00+00:00"}],
+            "C2": [{"id": "S2", "completed_at": "2026-12-01T08:00:00+00:00"}],
+        }})
+        baseline = results[MODEL_VERSION]
+        auto = results[MODEL_VERSION + "+auto"]
+        self.assertEqual((baseline["precision"], auto["precision"], auto["supported_precision"], auto["coverage"]),
+                         (0, 1, 1, 0.5))
+
     def test_correct_assignee_with_extra_source_loses_strict_credit(self):
         first = self.data["cases"][0]
         extra = {

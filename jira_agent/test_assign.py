@@ -8,13 +8,18 @@ import sqlite3
 import tempfile
 import unittest
 from contextlib import closing, contextmanager, redirect_stdout
+from dataclasses import replace
 from pathlib import Path
+from threading import Event
+from time import monotonic
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
-from .assign import AssignmentWorker, ResolutionError, main as assignment_main, resolve_unknown
-from .jira_read import JiraAccessDenied, JiraReader, timestamp
+from .assign import (
+    AssignmentWorker, MAX_RECEIPTS_PER_PASS, ResolutionError, main as assignment_main, resolve_unknown,
+)
+from .jira_read import Budget, JiraAccessDenied, JiraReader, timestamp
 from .journal import issue_version
 from .llm import AssignmentModel, LLMError
 from .pilot import Settings, Snapshot, Pilot
@@ -28,18 +33,27 @@ class AssignmentWire(Wire):
     def __init__(self, data):
         super().__init__(data)
         self.receipts = {}
+        self.actors[DUTY] = user("duty", "operators")
         self.writes = []
         self.assignment_calls = []
+        self.status_calls = []
         self.after_commit_error = False
+        self.before_commit_error = False
         self.before_assign = None
+        self.before_connect = None
+        self.before_reply = None
         self.before_resolve = None
         self.resolution_calls = []
-        self.actors[DUTY] = user("duty", "operators")
+        self.auto_enabled = True
 
     def connection_for_assignment(self, timeout):
         wire = self
 
         class Connection:
+            def connect(self):
+                if wire.before_connect:
+                    wire.before_connect()
+
             def request(self, method, path, headers, body=None):
                 if path.startswith("/jira/rest/api/2/search?"):
                     params = parse_qs(urlsplit(path).query)
@@ -57,8 +71,11 @@ class AssignmentWire(Wire):
                     parameters = parse_qs(body)
                     fields = {k: v[0] for k, v in parameters.items()}
                     op = fields["operation"]
-                    if fields["action"] == "resolve":
-                        assert headers["Authorization"] == "Bearer " + DUTY
+                    action = fields["action"]
+                    if action == "resolve":
+                        if headers["Authorization"] != "Bearer " + DUTY:
+                            self.status, self.raw = 403, b"{}"
+                            return
                         row = wire.issues[fields["issue"]]["fields"]
                         wire.resolution_calls.append(fields)
                         if wire.before_resolve:
@@ -72,21 +89,30 @@ class AssignmentWire(Wire):
                         self.status, self.raw = 200, json.dumps({"status": status}).encode()
                         return
                     assert headers["Authorization"] == "Bearer " + OPERATOR
-                    if fields["action"] == "assign" and op not in wire.receipts:
+                    if action == "status":
+                        wire.status_calls.append(op)
+                    if action == "assign":
                         wire.assignment_calls.append(fields["issue"])
+                    if action == "assign" and op not in wire.receipts:
+                        if wire.before_commit_error:
+                            raise OSError("no receipt")
                         row = wire.issues[fields["issue"]]["fields"]
                         if wire.before_assign:
                             wire.before_assign(row)
                         if row["assignee"] or fields["version"] != str(int(timestamp(row["updated"]).timestamp()*1000)):
                             wire.receipts[op] = "conflict"
-                        elif not wire.evidence_matches(parameters.get("evidence", [])):
+                        elif not wire.evidence_matches(parameters.get("evidence", []), fields, row):
                             wire.receipts[op] = "denied"
+                        elif not wire.auto_enabled:
+                            wire.receipts[op] = "auto_disabled"
                         else:
                             row["assignee"] = {"key": fields["candidate"]}
                             wire.writes.append((fields["issue"], fields["candidate"]))
                             wire.receipts[op] = "assigned"
                             if wire.after_commit_error:
                                 raise OSError("reply lost")
+                            if wire.before_reply:
+                                wire.before_reply()
                     self.status, value = 200, {"status": wire.receipts.get(op, "unknown")}
                 else:
                     self.status, value = wire.respond(method, path, headers)
@@ -108,7 +134,7 @@ class AssignmentWire(Wire):
                 self.close()
         return Connection()
 
-    def evidence_matches(self, proofs):
+    def evidence_matches(self, proofs, command, target):
         if not proofs:
             return False
         for proof in proofs:
@@ -119,6 +145,11 @@ class AssignmentWire(Wire):
                     or fields["status"]["id"] != "6" or issue_id != source["id"]
                     or version != str(int(timestamp(fields["updated"]).timestamp() * 1000))
                     or not fields[FIELD] or digest != hashlib.sha256(fields[FIELD].encode()).hexdigest()):
+                return False
+            work = json.loads(fields[FIELD])
+            if (work["worker"] != command["candidate"] or "_".join(work["label"]) != command["label"]
+                    or not timestamp(work["completed_at"]) <= timestamp(work["confirmed_at"])
+                    < timestamp(target["created"])):
                 return False
         return True
 
@@ -166,9 +197,12 @@ class AssignmentTests(unittest.TestCase):
                 self.assertEqual((result["status"], wire.writes), ("assigned", [(KEY, who)]))
                 self.assertEqual(wire.issues[KEY]["fields"]["assignee"]["key"], who)
                 payload = json.loads(self.reply.call_args.args[0][1]["content"])
-                self.assertEqual(set(payload), {"description", "candidates"})
+                self.assertEqual(set(payload), {"label", "candidates"})
                 self.assertNotIn(who, json.dumps(payload))
                 self.assertEqual(set(payload["candidates"]), {"C1", "C2"})
+                self.assertEqual(payload["label"], ["revoke", "vpn"])
+                self.assertEqual(set(payload["candidates"]["C1"][0]), {"id", "completed_at"})
+                self.assertNotIn("DEMO", json.dumps(payload))
 
     def test_choice_with_experience_only_in_another_class_does_not_send_assignment(self):
         with scenario(self.model, two_types=True) as (worker, wire):
@@ -183,7 +217,7 @@ class AssignmentTests(unittest.TestCase):
             self.reply.assert_called_once()
             payload = json.loads(self.reply.call_args.args[0][1]["content"])
             self.assertEqual(set(payload["candidates"]), {"C1"})
-            self.assertEqual([work["label"] for work in payload["candidates"]["C1"]], [["revoke", "vpn"]])
+            self.assertEqual(payload["label"], ["revoke", "vpn"])
             post.assert_not_called()
             self.assertEqual(wire.writes, [])
             self.assertIsNone(wire.issues[KEY]["fields"]["assignee"])
@@ -272,7 +306,105 @@ class AssignmentTests(unittest.TestCase):
             self.reply.side_effect = revoke
             result, = worker.once()
             self.assertEqual(result["status"], "manual")
+            self.assertEqual(wire.assignment_calls, [])
             self.assertEqual(wire.writes, [])
+            self.assertIsNone(wire.issues[KEY]["fields"]["assignee"])
+
+    def test_revocation_at_executor_stops_write(self):
+        with scenario(self.model) as (worker, wire):
+            wire.before_assign = lambda _: wire.denied.add((OPERATOR, "issue/DEMO-11"))
+            self.assertEqual(worker.process(KEY)["status"], "denied")
+            self.assertEqual(wire.assignment_calls, [KEY])
+            self.assertEqual(wire.writes, [])
+            self.assertIsNone(wire.issues[KEY]["fields"]["assignee"])
+
+    def test_jira_switch_blocks_a_post_with_current_evidence(self):
+        with scenario(self.model) as (worker, wire):
+            wire.before_assign = lambda _: setattr(wire, "auto_enabled", False)
+            self.assertEqual(worker.process(KEY)["status"], "auto_disabled")
+            self.assertEqual(wire.assignment_calls, [KEY])
+            self.assertEqual(wire.writes, [])
+            self.assertIsNone(wire.issues[KEY]["fields"]["assignee"])
+
+    def test_single_request_budget_includes_both_reads_and_write_confirmation(self):
+        for limit, status, calls, gets in [(1, "manual", [], 1), (31, "manual", [], 30),
+                                            (32, "assigned", [KEY], 31)]:
+            with self.subTest(limit=limit), scenario(self.model) as (worker, wire):
+                worker.settings = replace(worker.settings, max_requests=limit)
+                result = worker.process(KEY)
+                self.assertEqual((result["status"], wire.assignment_calls), (status, calls))
+                self.assertEqual(len(wire.calls), gets)
+                if not calls:
+                    self.assertEqual(result["reason"], "jira_budget_exhausted")
+                    self.assertEqual(wire.writes, [])
+                    self.assertIsNone(wire.issues[KEY]["fields"]["assignee"])
+                else:
+                    self.assertEqual(wire.writes, [(KEY, "anna")])
+                    self.assertEqual(wire.issues[KEY]["fields"]["assignee"], {"key": "anna"})
+
+    def test_stalled_model_cannot_write_after_the_shared_deadline(self):
+        gate = Event()
+        with scenario(self.model) as (worker, wire):
+            def slow_reply(*args, **kwargs):
+                gate.wait(2)
+                return decision()
+            self.reply.side_effect = slow_reply
+            try:
+                with patch.object(worker, "budget", side_effect=lambda: Budget(monotonic() + 0.1, 64)):
+                    result = worker.process(KEY)
+                self.assertEqual(result, {"status": "manual", "reason": "jira_budget_exhausted"})
+                self.reply.assert_called_once()
+            finally:
+                gate.set()
+                if worker.selection.runner.thread is not None:
+                    worker.selection.runner.thread.join(timeout=2)
+            self.assertEqual(wire.assignment_calls, [])
+            self.assertIsNone(wire.issues[KEY]["fields"]["assignee"])
+
+    def test_auto_requires_loopback(self):
+        with self.assertRaises(ValueError):
+            AssignmentModel("https://gateway.example.test/v1", "test")
+        for endpoint in ("http://127.0.0.1:8000/v1", "http://[::1]:8000/v1"):
+            self.assertIsInstance(AssignmentModel(endpoint, "test"), AssignmentModel)
+
+    def test_deadline_before_dispatch_allows_a_new_evaluation(self):
+        gate = Event()
+        with scenario(self.model) as (worker, wire):
+            wire.before_connect = lambda: gate.wait(2)
+            try:
+                with patch.object(worker, "budget",
+                                  side_effect=lambda: Budget(monotonic() + 0.3, 64, worker.jira_calls)):
+                    result = worker.process(KEY)
+                self.assertEqual(result, {"status": "manual", "reason": "jira_budget_exhausted"})
+                self.assertEqual(worker.db.execute("SELECT COUNT(*) FROM operations").fetchone(), (0,))
+            finally:
+                gate.set()
+                if worker.jira_calls.thread is not None:
+                    worker.jira_calls.thread.join(timeout=2)
+            self.assertEqual(wire.assignment_calls, [])
+            self.assertIsNone(wire.issues[KEY]["fields"]["assignee"])
+            self.assertEqual(worker.process(KEY)["status"], "assigned")
+            self.assertEqual(wire.writes, [(KEY, "anna")])
+
+    def test_deadline_after_dispatch_requires_the_original_receipt(self):
+        gate = Event()
+        with scenario(self.model) as (worker, wire):
+            wire.before_reply = lambda: gate.wait(2)
+            try:
+                with patch.object(worker, "budget",
+                                  side_effect=lambda: Budget(monotonic() + 0.3, 64, worker.jira_calls)):
+                    first = worker.process(KEY)
+                self.assertEqual((first["status"], first["reason"]), ("unknown", "jira_budget_exhausted"))
+            finally:
+                gate.set()
+                if worker.jira_calls.thread is not None:
+                    worker.jira_calls.thread.join(timeout=2)
+            self.assertEqual(worker.process(KEY), {
+                "status": "assigned", "operation": first["operation"], "candidate": "anna",
+            })
+            self.assertEqual(wire.status_calls, [first["operation"]])
+            self.assertEqual(wire.assignment_calls, [KEY])
+            self.assertEqual(wire.issues[KEY]["fields"]["assignee"], {"key": "anna"})
 
     def test_recover_lost_response(self):
         with scenario(self.model) as (worker, wire):
@@ -283,6 +415,9 @@ class AssignmentTests(unittest.TestCase):
             second, = restarted.once()
             self.assertEqual((second["status"], first["operation"]), ("assigned", second["operation"]))
             self.assertEqual(wire.writes, [(KEY, "anna")])
+            self.assertEqual(wire.assignment_calls, [KEY])
+            self.assertEqual(wire.status_calls, [first["operation"]])
+            self.assertEqual(wire.issues[KEY]["fields"]["assignee"], {"key": "anna"})
             self.reply.assert_called_once()
 
     def test_operator_closes_operation_interrupted_before_send_and_prevents_replay(self):
@@ -334,6 +469,24 @@ class AssignmentTests(unittest.TestCase):
             self.assertEqual(wire.issues[KEY]["fields"]["assignee"]["key"], "ilya")
             self.assertEqual(wire.assignment_calls, [])
 
+    def test_unknown_blocks_new_issue_version_until_the_owner_closes_it(self):
+        with scenario(self.model) as (worker, wire):
+            wire.before_commit_error = True
+            first = worker.process(KEY)
+            op = first["operation"]
+            self.assertEqual((first["status"], first["reason"]), ("unknown", "receipt_unavailable"))
+            wire.issues[KEY]["fields"]["updated"] = "2026-12-05T12:05:00Z"
+            restarted = AssignmentWorker(worker.pilot, self.model, OPERATOR, worker.db)
+            self.assertEqual(restarted.process(KEY), {"status": "unknown", "operation": op})
+            worker.settings.mode_file.write_text("off")
+            with self.assertRaises(JiraAccessDenied):
+                resolve_unknown(worker.settings, worker.reader, worker.db, OPERATOR, op, "not_applied", "AUDIT-47")
+            result = resolve_unknown(worker.settings, worker.reader, worker.db, DUTY, op, "not_applied", "AUDIT-47")
+            self.assertEqual(result["status"], "not_applied")
+            self.assertEqual(worker.db.execute("SELECT op,issue FROM decision_sources").fetchall(), [(op, "DEMO-11")])
+            self.assertEqual(wire.assignment_calls, [KEY])
+            self.assertIsNone(wire.issues[KEY]["fields"]["assignee"])
+
     def test_resolution_requires_paused_queue_and_operator_access(self):
         with scenario(self.model) as (worker, wire):
             op = self.pending(worker, wire)
@@ -374,6 +527,20 @@ class AssignmentTests(unittest.TestCase):
         with worker.db:
             worker.db.execute("INSERT INTO operations VALUES(?,?,?,?,?, 'pending')", (worker.scope, KEY, version, "anna", op))
         return op
+
+    def test_receipt_batch_rotates_without_duplicate_status_checks_from_search(self):
+        with scenario(self.model) as (worker, wire):
+            ops = [str(uuid4()) for _ in range(MAX_RECEIPTS_PER_PASS + 1)]
+            for index, op in enumerate(ops, 1):
+                with worker.db:
+                    worker.db.execute("INSERT INTO operations VALUES(?,?,?,?,?,'pending')",
+                                      (worker.scope, f"DEMO-{index}", "1", "anna", op))
+            worker.once()
+            self.assertEqual(wire.status_calls, ops[:-1])
+            worker.once()
+            self.assertEqual(wire.status_calls, ops)
+            self.assertEqual(wire.assignment_calls, [])
+            self.assertIsNone(wire.issues[KEY]["fields"]["assignee"])
 
     def test_disabled_or_restricted_sources_skip_model(self):
         with scenario(self.model) as (worker, wire):

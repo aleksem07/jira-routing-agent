@@ -14,13 +14,17 @@ import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.util.Base64;
 import java.util.HashSet;
+import java.util.Set;
 import java.util.concurrent.locks.Lock;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import java.util.regex.Pattern;
 
 /** Both the service and the operator enter the same Jira cluster lock. */
 final class AssignmentGate {
     private static final JsonFactory JSON = new JsonFactory();
+    private static final Set<String> LABELS = Set.of(
+            "revoke_vpn", "grant_vpn", "revoke_gitlab", "grant_gitlab", "reset_mfa", "unlock_ad");
     private static final Pattern TIMESTAMP = Pattern.compile(
             "\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d{1,6})?(?:Z|[+-]\\d{2}:?\\d{2})");
 
@@ -41,15 +45,19 @@ final class AssignmentGate {
             digest = fields[3];
         }
 
-        boolean matches(long id, long updated, Object completion, String candidate, Instant targetCreated) {
+        boolean matches(long id, long updated, Object completion, String candidate, String label, Instant targetCreated) {
             return issueId.equals(Long.toString(id)) && version.equals(Long.toString(updated))
                     && completion instanceof String && ((String) completion).length() <= 1024
                     && digest.equals(sha256((String) completion))
-                    && confirmationMatches((String) completion, candidate, targetCreated);
+                    && confirmationMatches((String) completion, candidate, label, targetCreated);
         }
     }
 
-    private static boolean confirmationMatches(String completion, String candidate, Instant targetCreated) {
+    static boolean supportedLabel(String label) {
+        return label != null && LABELS.contains(label);
+    }
+
+    private static boolean confirmationMatches(String completion, String candidate, String label, Instant targetCreated) {
         try (JsonParser parser = JSON.createJsonParser(completion)) {
             if (parser.nextToken() != JsonToken.START_OBJECT) return false;
             var fields = new HashSet<String>();
@@ -61,9 +69,12 @@ final class AssignmentGate {
                 if (!fields.add(field)) return false;
                 JsonToken value = parser.nextToken();
                 if ("label".equals(field)) {
-                    if (value != JsonToken.START_ARRAY || parser.nextToken() != JsonToken.VALUE_STRING
-                            || parser.nextToken() != JsonToken.VALUE_STRING
-                            || parser.nextToken() != JsonToken.END_ARRAY) return false;
+                    if (value != JsonToken.START_ARRAY || parser.nextToken() != JsonToken.VALUE_STRING) return false;
+                    String[] expected = label.split("_");
+                    if (!expected[0].equals(parser.getText()) || parser.nextToken() != JsonToken.VALUE_STRING
+                            || !expected[1].equals(parser.getText()) || parser.nextToken() != JsonToken.END_ARRAY) {
+                        return false;
+                    }
                     continue;
                 }
                 if (value != JsonToken.VALUE_STRING) return false;
@@ -138,5 +149,9 @@ final class AssignmentGate {
         } finally {
             lock.unlock();
         }
+    }
+
+    static String writeIfEnabled(boolean manual, BooleanSupplier autoEnabled, Supplier<String> write) {
+        return manual || autoEnabled.getAsBoolean() ? write.get() : "auto_disabled";
     }
 }

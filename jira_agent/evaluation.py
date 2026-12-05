@@ -8,10 +8,12 @@ import os
 from collections import Counter, defaultdict
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from time import perf_counter
+from time import monotonic, perf_counter
 from urllib.parse import urlsplit
 
-from .jira_read import parse_json, timestamp
+from .assign import AssignmentSelection, assignment_label, model_candidates
+from .jira_read import Budget, DeadlineExceeded, parse_json, timestamp
+from .llm import AssignmentModel, LLMError
 from .model import MODEL_VERSION, LocalModel, lexical_label
 from .pilot import Completion, label_pair
 from .router import manual, rank_votes
@@ -67,31 +69,49 @@ def load_holdout(path):
     return data["holdout_id"], hashlib.sha256(raw).hexdigest(), cases, data.get("llm_approval")
 
 
-def _route(case, classify):
-    label = classify(case["text"])
+def _route(case, classify, selection=None):
+    label = (classify(case["text"]) if selection is None else assignment_label(case["text"], classify))
     if label is None:
         return label, frozenset(), manual("unclear_request")
     if not case["eligible"]:
         return label, frozenset(), manual("no_eligible_employee")
-    votes = defaultdict(list)
-    for ref, record in case["history"]:
-        if record.label == label and record.worker in case["eligible"] and record.confirmed < case["created"]:
+    history = [(ref, record) for ref, record in case["history"]
+               if record.label == label and record.worker in case["eligible"] and record.confirmed < case["created"]]
+    sources = frozenset(ref for ref, _ in history)
+    if not history:
+        return label, sources, manual("no_confirmed_experience")
+    if selection is None:
+        votes = defaultdict(list)
+        for ref, record in history:
             votes[record.worker].append((ref, ref, record.at))
-    sources = frozenset(ref for items in votes.values() for ref, _, _ in items)
-    return label, sources, rank_votes(votes)
+        return label, sources, rank_votes(votes)
+    aliases = {f"S{index}": item for index, item in enumerate(history, 1)}
+    candidates, workers = model_candidates([(alias, record) for alias, (_, record) in aliases.items()])
+    try:
+        choice = selection.choose(label, candidates, Budget(monotonic() + 10, 0))
+    except DeadlineExceeded:
+        decision = manual("jira_budget_exhausted")
+    except LLMError as error:
+        decision = manual(error.reason)
+    else:
+        decision = manual("llm_manual") if choice is None else {
+            "status": "prepared", "candidate": workers[choice["candidate"]],
+            "evidence": [(aliases[ref][0], ref) for ref in choice["sources"]],
+        }
+    return label, sources, decision
 
 
-def _measure(cases, classify, *, verifier=None, prices=None):
+def _measure(cases, classify, *, verifier=None, prices=None, selection=None):
     reasons = Counter()
     candidates = Counter()
     withheld = defaultdict(Counter)
     discrepancies = []
     latency = []
     correct = labels = evidence = llm_calls = metered = input_tokens = output_tokens = 0
-    fully_correct = 0
+    fully_correct = supported = 0
     for case_number, case in enumerate(cases, start=1):
         started = perf_counter()
-        label, sources, decision = _route(case, classify)
+        label, sources, decision = _route(case, classify, selection)
         label_matches = label == case["label"]
         evidence_matches = sources == case["evidence"]
         assignee_matches = decision.get("candidate") in case["acceptable"]
@@ -124,6 +144,10 @@ def _measure(cases, classify, *, verifier=None, prices=None):
             candidates[decision["candidate"]] += 1
             correct += label_matches and assignee_matches
             fully_correct += fully_matches
+            selected = {card for card, _ in decision["evidence"]}
+            supported += label_matches and assignee_matches and bool(selected) and selected <= case["evidence"]
+            if selection is not None and not selected <= case["evidence"]:
+                checks.append("selected_evidence_mismatch")
             if not case["acceptable"]:
                 checks.append("unexpected_recommendation")
             elif not assignee_matches:
@@ -145,6 +169,7 @@ def _measure(cases, classify, *, verifier=None, prices=None):
         "precision": correct / issued if issued else None, "coverage": issued / count,
         "fully_correct_recommendations": fully_correct,
         "full_precision": fully_correct / issued if issued else None,
+        "supported_recommendations": supported, "supported_precision": supported / issued if issued else None,
         "manual_reasons": dict(sorted(reasons.items())), "discrepancies": discrepancies,
         "recommended_workers": len(candidates),
         "largest_worker_share": max(candidates.values()) / issued if issued else None,
@@ -164,13 +189,15 @@ def _measure(cases, classify, *, verifier=None, prices=None):
     return report
 
 
-def evaluate(cases, *, verifier=None, prices=None):
+def evaluate(cases, *, verifier=None, prices=None, auto_model=None):
     if not cases:
         raise ValueError("An evaluation requires at least one case")
     model = LocalModel()
     result = {RULES_VERSION: _measure(cases, lexical_label), MODEL_VERSION: _measure(cases, model.classify)}
     if verifier is not None:
         result[MODEL_VERSION + "+llm"] = _measure(cases, model.classify, verifier=verifier, prices=prices)
+    if auto_model is not None:
+        result[MODEL_VERSION + "+auto"] = _measure(cases, model.classify, selection=AssignmentSelection(auto_model))
     return result
 
 
@@ -188,10 +215,15 @@ def _approved_verifier(approval, environment):
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Compare routing on an independent holdout")
     parser.add_argument("holdout")
-    parser.add_argument("--llm", action="store_true", help="use approved descriptions and provider")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--llm", action="store_true", help="use approved descriptions and provider")
+    mode.add_argument("--auto", action="store_true", help="compare selection by a loopback model, with no Jira access")
+    parser.add_argument("--env-file", help="model settings for --auto")
     parser.add_argument("--input-per-million", type=Decimal)
     parser.add_argument("--output-per-million", type=Decimal)
     args = parser.parse_args(argv)
+    if args.env_file and not args.auto:
+        parser.error("--env-file requires --auto")
     prices = (args.input_per_million, args.output_per_million)
     if prices == (None, None):
         prices = None
@@ -200,11 +232,14 @@ def main(argv=None):
     try:
         holdout_id, digest, cases, approval = load_holdout(args.holdout)
         verifier = _approved_verifier(approval, os.environ) if args.llm else None
-        report = evaluate(cases, verifier=verifier, prices=prices)
+        auto_model = AssignmentModel.from_environment(args.env_file) if args.auto else None
+        report = evaluate(cases, verifier=verifier, prices=prices, auto_model=auto_model)
     except (OSError, InvalidOperation, KeyError, TypeError, ValueError, RecursionError):
         parser.exit(2, "Invalid holdout, LLM approval, or pricing\n")
-    print(json.dumps({"holdout_id": holdout_id, "holdout_sha256": digest, "results": report},
-                     ensure_ascii=False, indent=2))
+    output = {"holdout_id": holdout_id, "holdout_sha256": digest, "results": report}
+    if auto_model is not None:
+        output["auto_model"] = auto_model.model
+    print(json.dumps(output, ensure_ascii=False, indent=2))
     return 0
 
 
