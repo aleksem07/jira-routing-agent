@@ -121,7 +121,7 @@ class JiraReader:
     def assignment_operation(self, token, budget, **fields):
         """The only write destination is the conditional assignment servlet."""
         return self._request("POST", self.path + "/plugins/servlet/jira-routing/assignment",
-                             token, budget, urlencode(fields))
+                             token, budget, urlencode(fields, doseq=True))
 
     def connection(self, timeout):
         return http.client.HTTPSConnection(self.host, self.port, timeout=timeout)

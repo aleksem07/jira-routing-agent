@@ -6,14 +6,13 @@ import os
 import sqlite3
 import sys
 from contextlib import closing
-from datetime import timedelta
 from pathlib import Path
 from time import monotonic
 from uuid import uuid4
 
 from .jira_read import Budget, ISSUE_KEY, JiraError, JiraReader
 from .llm import AssignmentModel, LLMError
-from .journal import issue_version, prepare_journal
+from .journal import issue_version as jira_version, prepare_journal
 from .pilot import Pilot, Settings, Snapshot
 from .router import manual
 
@@ -58,28 +57,34 @@ class AssignmentWorker:
         reader = self.reader
         settings = self.settings
         snap = self.pilot.snapshot
-        if not (snap.starts < issue.created <= snap.through <= snap.published <= self.pilot.clock()
-                <= snap.through + timedelta(seconds=settings.snapshot_age)):
+        if not snap.covers(issue.created, self.pilot.clock(), settings.snapshot_age):
             return None, "history_incomplete"
-        sources = [s for s in snap.records if s.id != issue.id and s.completion.confirmed < issue.created]
+        label = self.pilot.model.classify(issue.text)
+        if label is None:
+            return None, "unclear_request"
+        sources = [source for source in snap.records
+                   if source.id != issue.id and source.completion.label == label
+                   and source.completion.confirmed < issue.created]
         eligible = self.pilot._eligibility(key, sources, budget)
         workers = sorted(worker for worker, login in eligible.items() if login)
         aliases = {worker: f"C{i}" for i, worker in enumerate(workers, 1)}
         candidates = {alias: [] for alias in aliases.values()}
-        references = {}
+        evidence = {}
         for index, source in enumerate(sources, 1):
             work = source.completion
-            if work.worker in aliases:
-                if not self.pilot._source_visible(source, self.token, budget):
-                    return None, "evidence_restricted"
-                references[f"S{index}"] = source
-                candidates[aliases[work.worker]].append({
-                    "id": f"S{index}", "label": list(work.label),
-                    "completed_at": work.at.isoformat(),
-                })
+            if work.worker not in aliases:
+                continue
+            digest = self.pilot._source_digest(source, self.token, budget)
+            if digest is None:
+                return None, "evidence_restricted"
+            ref = f"S{index}"
+            candidates[aliases[work.worker]].append({
+                "id": ref, "label": list(work.label), "completed_at": work.at.isoformat(),
+            })
+            evidence[ref] = (source, digest)
         if not candidates:
             return None, "no_confirmed_experience"
-        return (candidates, {alias: worker for worker, alias in aliases.items()}, references), None
+        return (candidates, {alias: worker for worker, alias in aliases.items()}, evidence), None
 
     def reconcile(self, key, candidate, op, receipt=None):
         budget = self.budget()
@@ -113,7 +118,7 @@ class AssignmentWorker:
         issue, reason = self.inputs(key, budget)
         if reason:
             return manual(reason)
-        version = issue_version(issue.updated)
+        version = jira_version(issue.updated)
 
         def handoff(reason):
             with self.db:
@@ -149,6 +154,9 @@ class AssignmentWorker:
         if self.settings.mode() != "auto":
             return manual("pilot_disabled")
         worker = workers[choice["candidate"]]
+        selected = [references[ref] for ref in choice["sources"]]
+        proofs = sorted(":".join((src.key, src.id, jira_version(src.updated), digest))
+                        for src, digest in selected)
         op = str(uuid4())
         with self.db:
             inserted = self.db.execute("INSERT OR IGNORE INTO operations VALUES(?,?,?,?,?, 'pending')",
@@ -157,14 +165,14 @@ class AssignmentWorker:
                 return {"status": "in_progress"}
             self.db.execute("DELETE FROM manual_reviews WHERE scope=? AND issue=? AND version=?",
                             (self.scope, key, version))
-            for ref in choice["sources"]:
-                source = references[ref]
+            for source, _ in selected:
                 self.db.execute("INSERT INTO decision_sources VALUES(?,?,?,?,?,?)",
                                 (self.scope, op, source.key, source.id, source.updated.isoformat(),
                                  " / ".join(source.completion.label)))
         try:
             receipt = self.reader.assignment_operation(self.token, self.budget(), action="assign", issue=key,
-                                                       candidate=worker, version=version, operation=op)
+                                                       candidate=worker, version=version, operation=op,
+                                                       evidence=proofs)
             return self.reconcile(key, worker, op, receipt)
         except (JiraError, KeyError, TypeError, ValueError):
             return {"status": "unknown", "operation": op}

@@ -38,8 +38,8 @@ def snapshot(completions=(("anna", 2), ("anna", 3), ("ilya", 4))):
     ]
     return {"schema": 1, "jira": ORIGIN, "project": "DEMO", "issue_type": "10002",
             "completed_status": "6", "completion_field": FIELD, "complete": True,
-            "from": "2026-12-01T00:00:00Z", "through": "2026-12-05T11:00:00Z",
-            "published_at": "2026-12-05T11:30:00Z", "record_count": len(rows), "records": rows}
+            "from": "2026-12-01T00:00:00Z", "through": "2026-12-05T12:15:00Z",
+            "published_at": "2026-12-05T12:30:00Z", "record_count": len(rows), "records": rows}
 
 
 def user(key, *groups):
@@ -278,6 +278,36 @@ class PilotTests(unittest.TestCase):
         settings = dict(assignments)
         self.assertEqual(settings["JIRA_PILOT_READER_TOKEN"], "")
         self.assertEqual(settings["JIRA_PILOT_SNAPSHOT_SHA256"], "")
+
+    def test_snapshot_covers_issues_created_before_or_at_through(self):
+        app = self.app()
+        fields = self.wire.issues[KEY]["fields"]
+        fields["updated"] = "2026-12-05T12:16:00Z"
+        for created in ("2026-12-05T12:14:59Z", self.data["through"]):
+            with self.subTest(created=created):
+                fields["created"] = created
+                status, result = self.request(app)
+                self.assertEqual((status, result["status"], result["candidate"]),
+                                 ("200 OK", "recommended", "anna"))
+                self.assertEqual(result["counts"], {"anna": 2, "ilya": 1})
+
+    def test_fresh_snapshot_ends_before_issue_creation(self):
+        fields = self.wire.issues[KEY]["fields"]
+        fields.update(created="2026-12-05T12:15:01Z", updated="2026-12-05T12:16:00Z")
+        app = self.app()
+        for mode, token in (("operator", OPERATOR), ("shadow", REVIEWER)):
+            with self.subTest(mode=mode):
+                self.mode_file.write_text(mode + "\n", encoding="utf-8")
+                self.wire.calls.clear()
+                status, result = self.request(app, token=token)
+                self.assertEqual((status, result["status"], result["reason"], result["mode"]),
+                                 ("200 OK", "manual", "history_incomplete", mode))
+                self.assertEqual(set(result), {"status", "reason", "trace_id", "mode"})
+                self.assertEqual([(caller, route.removeprefix("/jira/rest/api/2/"))
+                                  for _, route, caller, _ in self.wire.calls],
+                                 [(token, "myself"), (token, "issue/" + KEY), (READER, "myself"),
+                                  (READER, "mypermissions"), (READER, "issue/" + KEY)])
+                self.assertIsNone(fields["assignee"])
 
     def test_stale_snapshot_and_late_record_do_not_create_a_vote(self):
         app = self.app()

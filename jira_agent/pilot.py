@@ -85,6 +85,10 @@ class Snapshot:
     published: datetime
     records: tuple
 
+    def covers(self, created, now, max_age):
+        return (self.starts < created <= self.through
+                and self.published <= now <= self.through + timedelta(seconds=max_age))
+
     @classmethod
     def load(cls, settings):
         path, digest = settings.snapshot_file, settings.snapshot_digest
@@ -218,9 +222,7 @@ class Pilot:
             return manual("reader_permissions")
         if self.reader.issue(issue.key, token, budget) != issue:
             return manual("issue_changed")
-        now = self.clock()
-        if (not snapshot.published <= now <= snapshot.through + timedelta(seconds=settings.snapshot_age)
-                or not snapshot.starts < issue.created <= now):
+        if not snapshot.covers(issue.created, self.clock(), settings.snapshot_age):
             return manual("history_incomplete")
         label = self.model.classify(issue.text)
         if label is None:
@@ -239,7 +241,7 @@ class Pilot:
         if decision["status"] == "prepared" and self._eligibility(issue.key, sources, budget) != eligibility:
             return manual("eligibility_changed")
         try:
-            if not all(self._source_visible(source, viewer_token, budget) for source in voting_sources):
+            if not all(self._source_digest(source, viewer_token, budget) for source in voting_sources):
                 return manual("evidence_restricted")
         except (JiraAccessDenied, JiraUnavailable, ValueError, RecursionError):
             return manual("evidence_restricted")
@@ -263,7 +265,7 @@ class Pilot:
                                              settings.reader_token, budget)
                 for worker in sorted({source.completion.worker for source in sources})}
 
-    def _source_visible(self, source, viewer_token, budget):
+    def _source_digest(self, source, viewer_token, budget):
         settings = self.settings
         # A field on the completed issue is the source. Its live value and version
         # must still match for both Jira identities.
@@ -273,8 +275,8 @@ class Pilot:
                     or (issue.project, issue.issue_type) != (settings.project, settings.issue_type)
                     or issue.completion is None or len(issue.completion) > 1024
                     or Completion.parse(parse_json(issue.completion)) != source.completion):
-                return False
-        return True
+                return None
+        return hashlib.sha256(issue.completion.encode()).hexdigest()
 
 
 class Application:
