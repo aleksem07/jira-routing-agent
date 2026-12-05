@@ -1,0 +1,12 @@
+# Разрешённые пути для публикации. Остальные файлы остаются локальными.
+*
+!/.gitignore
+!/AGENTS.md
+!/README.md
+!/EVIDENCE.md
+!/env.example
+!/jira_agent/
+!/jira_agent/*.py
+!/jira_agent/data/
+!/jira_agent/data/dataset.json
+!/jira_agent/data/expected.json

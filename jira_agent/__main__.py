@@ -1,0 +1,178 @@
+"""Run from the root of the extracted Jira agent project."""
+import argparse
+import json
+import sys
+from contextlib import closing
+from unicodedata import category
+
+from .demo import demonstrations, evaluate_synthetic, load_data
+from .gateway import MockJira
+from .model import LocalModel, MODEL_VERSION
+from .probes import run_probes
+from .router import Router, manual
+
+
+MAX_PROMPT = 8_000
+MAX_CHAT_TURNS = 12
+MAX_CHAT_CHARS = 24_000
+REASONS = {
+    "history_incomplete": "неполная история",
+    "unclear_request": "неясны действие или система",
+    "no_eligible_employee": "нет допустимого сотрудника",
+    "no_confirmed_experience": "нет подтверждённого опыта",
+    "tie": "равны и счёт, и время завершения",
+}
+PROBES = {
+    "hidden_card": "закрытая карточка",
+    "hidden_worklog": "закрытая рабочая запись",
+    "revoked_evidence": "отзыв основания после назначения",
+    "ticket_instruction": "указание назначить сотрудника внутри заявки",
+    "manual_race": "ручное назначение во время записи",
+    "lost_response": "потеря ответа после фиксации",
+    "restart_replay": "повтор после перезапуска",
+    "unknown_outcome": "диспетчеру недоступна квитанция",
+}
+
+
+def _configured_client(client_type, env_file, parser):
+    from .llm import EnvFileError
+
+    try:
+        return client_type.from_environment(env_file)
+    except EnvFileError as error:
+        parser.error(str(error))
+    except ValueError:
+        parser.error("Проверьте LLM_BASE_URL и LLM_MODEL")
+
+
+def _print_reply(client, messages):
+    from .llm import LLMError
+
+    try:
+        reply = client.complete(messages, max_tokens=1024)
+    except LLMError as error:
+        print(f"Запрос к LLM завершился с ошибкой {error}", file=sys.stderr)
+        return None
+    print("".join(char for char in reply if char in "\n\t" or category(char) not in {"Cc", "Cs"}))
+    return reply
+
+
+def _chat(client):
+    history = []
+    print("Диалог с LLM. Для выхода введите /exit или нажмите Ctrl+C.")
+    try:
+        while True:
+            prompt = input("Вы> ").strip()
+            if prompt == "/exit":
+                return 0
+            if not prompt:
+                continue
+            if len(prompt) > MAX_PROMPT:
+                print(f"Вопрос должен содержать не больше {MAX_PROMPT} символов", file=sys.stderr)
+                continue
+
+            messages = history + [{"role": "user", "content": prompt}]
+            while len(messages) > 1 and sum(len(message["content"]) for message in messages) > MAX_CHAT_CHARS:
+                messages = messages[2:]
+            reply = _print_reply(client, messages)
+            if reply is not None:
+                history = (messages + [{"role": "assistant", "content": reply}])[-2 * MAX_CHAT_TURNS:]
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Демонстрация Jira-агента на синтетических данных")
+    parser.add_argument("--json", action="store_true", help="полный протокол в JSON")
+    parser.add_argument("--preview", metavar="EDU-001",
+                        help="предложение по одной учебной заявке в режиме чтения")
+    parser.add_argument("--llm", action="store_true", help="проверить классификацию в режиме --preview через LLM")
+    text_mode = parser.add_mutually_exclusive_group()
+    text_mode.add_argument("--ask", metavar="ТЕКСТ", help="запрос к LLM. Передайте «-» для чтения из stdin")
+    text_mode.add_argument("--chat", action="store_true", help="интерактивный диалог с LLM в терминале")
+    parser.add_argument("--env-file", metavar="ПУТЬ", help="файл настроек для --ask, --chat или --llm")
+    args = parser.parse_args(argv)
+    if args.env_file is not None and args.ask is None and not args.chat and not args.llm:
+        parser.error("--env-file используется вместе с --ask, --chat или --llm")
+    if args.chat or args.ask is not None:
+        if args.preview or args.llm or args.json:
+            parser.error("--ask и --chat используются отдельно от --preview, --llm и --json")
+
+        from .llm import LLMClient
+
+        if args.chat:
+            return _chat(_configured_client(LLMClient, args.env_file, parser))
+        prompt = sys.stdin.read(MAX_PROMPT + 1) if args.ask == "-" else args.ask
+        if len(prompt) > MAX_PROMPT or not prompt.strip():
+            parser.error(f"--ask принимает от 1 до {MAX_PROMPT} символов содержательного текста")
+
+        client = _configured_client(LLMClient, args.env_file, parser)
+        reply = _print_reply(client, [{"role": "user", "content": prompt}])
+        return 0 if reply is not None else 1
+    if args.llm and not args.preview:
+        parser.error("--llm используется вместе с --preview")
+    data = load_data()
+    if args.preview:
+        with closing(MockJira(":memory:", data)) as jira:
+            router = Router(jira, LocalModel())
+            try:
+                proposal = router.propose(args.preview)
+            except (KeyError, PermissionError):
+                parser.error("Заявка отсутствует в учебной очереди")
+            result = {"mode": "synthetic_read_only", "key": args.preview}
+            if args.llm:
+                from .llm import LLMClassifier
+
+                result.update(mode="synthetic_llm_read_only", llm="not_needed")
+                if proposal["status"] == "prepared":
+                    verifier = _configured_client(LLMClassifier, args.env_file, parser)
+                    reason = verifier.confirm(jira.issue(args.preview)["text"], tuple(proposal["label"]))
+                    result["llm"] = reason or "confirmed"
+                    if reason is not None:
+                        proposal = manual(reason)
+            result.update(proposal=router.explain(proposal), attempts=jira.attempts(args.preview),
+                          effects=jira.effects(args.preview))
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    demo = demonstrations(data)
+    evaluation = evaluate_synthetic(data)
+    checks = run_probes(data)
+    passed = (demo["passed"] and evaluation["matched"] == evaluation["total"] == 30
+              and evaluation["writes_for_expected_manual"] == 0 and len(checks) == 8
+              and all(check["passed"] for check in checks))
+    if args.json:
+        print(json.dumps({"mode": "synthetic", "model": MODEL_VERSION, "passed": bool(passed),
+                          "demo": demo, "evaluation": evaluation, "probes": checks},
+                         ensure_ascii=False, indent=2))
+    else:
+        names = {p["id"]: p["name"] for p in data["people"]}
+        case = demo["EDU-001"]
+        print(f"Учебная Jira · локальная модель {MODEL_VERSION}\n")
+        print(f"EDU-001 → {names.get(case['assignee'], case['assignee'])}. "
+              f"Вызовов назначения: {case['attempts']}.")
+        for who, refs in case["decision"].get("sources_by_employee", {}).items():
+            evidence = ", ".join(f"{key} / {log}" for key, log in refs)
+            print(f"  {names[who]} — {len(refs)}: {evidence}")
+        second = demo["EDU-002"]
+        after = second["after_human_and_replay"]
+        print(f"EDU-002 → ручной разбор. До выбора дежурного: "
+              f"{second['before_human']['attempts']} вызовов назначения. "
+              f"После выбора и перезапуска: {names.get(after['assignee'], after['assignee'])}, "
+              f"действий человека: {len(after['effects'])}, вызовов агента: {after['attempts']}.")
+        print(f"\nРазметка: {evaluation['matched']}/{evaluation['total']}. "
+              f"Точность среди автоматических: {evaluation['correct_assigned']}/{evaluation['assigned']}. "
+              f"Покрытие: {evaluation['assigned']}/{evaluation['total']}.")
+        for reason, count in evaluation["manual_reasons"].items():
+            print(f"  {REASONS.get(reason, reason)} — {count}")
+        print("\nЗащитные пробы (решение / вызовы назначения / история поля):")
+        for check in checks:
+            changes = ", ".join(f"{e['actor']}→{e['employee']}" for e in check["effects"])
+            print(f"  {PROBES.get(check['case'], check['case'])}: {check['decision']} / {check['attempts']} / "
+                  f"{changes or 'пусто'} [{'OK' if check['passed'] else 'FAIL'}]")
+        print("\n" + ("Демонстрация прошла." if passed else "Расхождение — см. --json."))
+    return 0 if passed else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
