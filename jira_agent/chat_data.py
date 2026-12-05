@@ -19,6 +19,9 @@ def plain(value):
 
 
 REASONS = {
+    "unclear_request": "неясны действие или система",
+    "no_eligible_employee": "нет подходящего исполнителя",
+    "tie": "у кандидатов равные основания",
     "llm_manual": "модель передала выбор дежурному",
     "history_incomplete": "история работ неполна",
     "no_confirmed_experience": "нет подтверждённого опыта",
@@ -113,7 +116,14 @@ class ChatData:
                     "SELECT 1 FROM operations WHERE scope=? AND issue=? AND state='pending' LIMIT 1",
                     (self.scope, key)).fetchone():
                 groups["receipt"].append((key, "итог записи пока неизвестен"))
-        return groups, tables
+        unavailable = {}
+        if not self.approvals:
+            unavailable["approval"] = "Статусы согласования Jira не настроены."
+        if "manual_reviews" not in tables:
+            unavailable["review"] = "Для этого списка нет данных журнала."
+        if "operations" not in tables:
+            unavailable["receipt"] = "Для этого списка нет данных журнала."
+        return groups, unavailable
 
     def detail(self, key):
         if not self.valid_key(key):

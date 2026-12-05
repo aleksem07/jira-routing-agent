@@ -59,6 +59,7 @@
     },
     {
       "key": "DEMO-002",
+      "awaiting_approval": true,
       "project": "DEMO",
       "created": 1000,
       "text": "Отозвать удалённый доступ сотрудника по окончании договора",

@@ -1,19 +1,15 @@
-"""Console dialogue grounded in a personal, read-only view of Jira."""
+"""Console dialogue about the local example queue using the configured LLM."""
 
-import getpass
 import json
-import os
 import re
 import sqlite3
 import sys
-import warnings
 from collections import defaultdict
-from contextlib import ExitStack, closing
-from pathlib import Path
 from unicodedata import category
 
-from .chat_data import ChatData, display
-from .jira_read import ISSUE_KEY, JiraAccessDenied, JiraError, JiraReader, TOKEN, parse_json
+from .chat_data import display
+from .demo_chat import DemoChatData
+from .jira_read import JiraAccessDenied, JiraError, parse_json
 from .llm import LLMError
 
 
@@ -94,18 +90,14 @@ class Report:
         return f"[{index}] {self.data.link(key)}"
 
     def waiting(self, rows, complete):
-        data = self.data
-        groups, tables = data.waiting(rows)
+        groups, unavailable = self.data.waiting(rows)
         for kind in ("review", "approval", "receipt"):
             entries = groups[kind]
             if entries and complete:
                 self.claims.append(f"{HEADINGS[kind][0]} — {len(entries)}.")
             self.sections[kind] = [f"{self.numbered(k)} — {reason}" for k, reason in entries]
-            if kind == "approval" and not data.approvals:
-                self.sections[kind] = ["Статусы согласования Jira не настроены."]
-            elif ((kind == "review" and "manual_reviews" not in tables)
-                  or (kind == "receipt" and "operations" not in tables)):
-                self.sections[kind] = ["Для этого списка нет данных журнала."]
+            if kind in unavailable:
+                self.sections[kind] = [unavailable[kind]]
             elif not entries:
                 self.sections[kind] = ["В просмотренной выборке таких задач нет."]
 
@@ -215,52 +207,37 @@ class TaskChat:
             ref = 1
         if type(ref) is int and 1 <= ref <= len(self.keys):
             return self.keys[ref - 1]
-        mentioned = re.findall(r"(?<![\w-])" + ISSUE_KEY.pattern + r"(?![\w-])", question.upper())
-        if isinstance(ref, str) and self.data.valid_key(ref) and ref in mentioned:
+        if (isinstance(ref, str) and self.data.valid_key(ref)
+                and re.search(r"(?<![\w-])" + re.escape(ref) + r"(?![\w-])", question.upper())):
             return ref
         raise Clarify("Уточните ключ задачи или её номер в предыдущем ответе.")
 
 
 def console(model):
     try:
-        env = os.environ
-        reader = JiraReader(env["JIRA_PILOT_BASE_URL"], env["JIRA_PILOT_COMPLETION_FIELD"])
-        with ExitStack() as stack:
-            db = None
-            if env.get("JIRA_ASSIGN_STATE_DB"):
-                path = Path(env["JIRA_ASSIGN_STATE_DB"])
-                if not path.is_absolute():
-                    raise ValueError
-                db = stack.enter_context(closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)))
-            with warnings.catch_warnings():
-                warnings.simplefilter("error", getpass.GetPassWarning)
-                token = getpass.getpass("Личный токен Jira (ввод скрыт): ")
-            if not TOKEN.fullmatch(token):
-                raise ValueError
-            data = ChatData(reader, token, env["JIRA_PILOT_PROJECT"], env.get("JIRA_CHAT_APPROVAL_STATUS_IDS", ""), db)
-            chat = TaskChat(data, model)
-            print("Диалог о задачах Jira. Для выхода введите /exit.")
-            while True:
-                question = input("Вы> ").strip()
-                if question == "/exit":
-                    return 0
-                if not question:
-                    continue
-                if len(question) > 8000:
-                    print("Вопрос должен содержать не больше 8000 символов.")
-                    continue
-                try:
-                    reply = chat.reply(question)
-                    print("".join(c for c in reply if c == "\n" or category(c)[0] != "C"))
-                except Clarify as error:
-                    print(error)
-                except JiraAccessDenied:
-                    print("Задача недоступна или доступ отозван.")
-                except (LLMError, JiraError, sqlite3.Error, TypeError, KeyError, ValueError):
-                    print("Не удалось получить проверенный ответ. Проверьте подключения и повторите вопрос.")
+        chat = TaskChat(DemoChatData(), model)
+        print("Диалог по тестовым задачам Jira. Например: «Почему назначили DEMO-001?». Выход: /exit.")
+        while True:
+            question = input("Вы> ").strip()
+            if question == "/exit":
+                return 0
+            if not question:
+                continue
+            if len(question) > 8000:
+                print("Вопрос должен содержать не больше 8000 символов.")
+                continue
+            try:
+                reply = chat.reply(question)
+                print("".join(c for c in reply if c == "\n" or category(c)[0] != "C"))
+            except Clarify as error:
+                print(error)
+            except JiraAccessDenied:
+                print("Задача недоступна или доступ отозван.")
+            except (LLMError, JiraError, sqlite3.Error, TypeError, KeyError, ValueError):
+                print("Не удалось получить проверенный ответ. Проверьте подключения и повторите вопрос.")
     except (EOFError, KeyboardInterrupt):
         print()
         return 0
-    except (OSError, sqlite3.Error, ValueError, KeyError, getpass.GetPassWarning):
-        print("Проверьте параметры чата, доступ к журналу и терминал для скрытого ввода.", file=sys.stderr)
+    except (OSError, sqlite3.Error, ValueError, KeyError, TypeError):
+        print("Не удалось загрузить тестовые задачи. Проверьте файлы проекта.", file=sys.stderr)
         return 1

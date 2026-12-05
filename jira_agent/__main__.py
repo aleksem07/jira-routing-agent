@@ -91,10 +91,10 @@ def main(argv=None):
     text_mode = parser.add_mutually_exclusive_group()
     text_mode.add_argument("--ask", metavar="ТЕКСТ", help="запрос к LLM. Передайте «-» для чтения из stdin")
     text_mode.add_argument("--chat", action="store_true", help="интерактивный диалог с LLM в терминале")
-    text_mode.add_argument("--jira-chat", action="store_true", help="диалог о задачах Jira с личным токеном")
+    text_mode.add_argument("--jira-chat", action="store_true", help="диалог с LLM о тестовых задачах Jira")
     parser.add_argument("--env-file", metavar="ПУТЬ", help="файл настроек для --ask, --chat, --jira-chat или --llm")
     args = parser.parse_args(argv)
-    if args.env_file is not None and args.ask is None and not args.chat and not args.jira_chat and not args.llm:
+    if args.env_file is not None and args.preview and not args.llm and not args.jira_chat and not args.chat and args.ask is None:
         parser.error("--env-file используется вместе с --ask, --chat, --jira-chat или --llm")
     if args.chat or args.jira_chat or args.ask is not None:
         if args.preview or args.llm or args.json:

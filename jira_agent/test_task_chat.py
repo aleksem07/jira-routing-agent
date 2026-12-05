@@ -81,20 +81,19 @@ class ChatTests(unittest.TestCase):
         self.reader.connection = lambda timeout: self.wire.connection(self.reader.host, None, timeout)
         self.data = ChatData(self.reader, REVIEWER, "DEMO", "")
 
-    def test_console_dialogue_paging_followups_and_closed_issue(self):
-        model = scripted_model([("summary", None), ("person", None), ("detail", 2), ("detail", "DEMO-4")])
+    def test_console_uses_demo_queue_and_configured_llm(self):
+        model = scripted_model([("summary", None), ("detail", "DEMO-001"), ("person", None), ("waiting", None)])
         output = io.StringIO()
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         settings = Path(directory.name) / "synthetic-settings"
         settings.write_text("LLM_BASE_URL=http://127.0.0.1:8000/v1\nLLM_MODEL=synthetic-model\n")
-        with patch.dict(os.environ, {"JIRA_PILOT_PROJECT": "DEMO", "JIRA_PILOT_BASE_URL": ORIGIN,
-                                     "JIRA_PILOT_COMPLETION_FIELD": FIELD}, clear=True), \
+        with patch.dict(os.environ, {"JIRA_ASSIGN_STATE_DB": "/missing/live.sqlite3"}, clear=True), \
                 patch("jira_agent.llm.http.client.HTTPConnection") as gateway, \
-                patch("jira_agent.jira_read.http.client.HTTPSConnection", side_effect=self.wire.connection), \
-                patch("getpass.getpass", return_value=REVIEWER), redirect_stdout(output), \
-                patch("builtins.input", side_effect=["Кому распределены задачи?", "Покажи её задачи",
-                                                     "Почему вторая?", "Почему DEMO-4?", "/exit"]):
+                patch("jira_agent.jira_read.JiraReader._request", side_effect=AssertionError("Jira request")), \
+                patch("getpass.getpass", side_effect=AssertionError("PAT prompt")), redirect_stdout(output), \
+                patch("builtins.input", side_effect=["Кому распределены задачи?", "Почему DEMO-001?",
+                                                     "Покажи её задачи", "Что ждёт согласования?", "/exit"]):
             connection = gateway.return_value
             response = connection.getresponse.return_value.__enter__.return_value
             response.status = 200
@@ -109,15 +108,32 @@ class ChatTests(unittest.TestCase):
             connection.request.side_effect = on_request
             self.assertEqual(main(["--jira-chat", "--env-file", str(settings)]), 0)
         text = output.getvalue()
-        self.assertIn("В выборке незавершённых задач: 3", text)
-        self.assertIn("Анна (anna) — 2", text)
-        self.assertIn("Без исполнителя — 1", text)
-        self.assertIn("Дежурство", text)
-        self.assertIn("dispatcher", text)
-        self.assertEqual(self.wire.searches, [0, 2, 0, 2])
-        self.assertEqual([path.split("/")[-1] for _, path, _, _ in self.wire.calls], ["DEMO-2", "DEMO-4"])
+        self.assertIn("В выборке незавершённых задач: 30.", text)
+        self.assertIn("Анна Смирнова (anna) — 3", text)
+        self.assertIn("Без исполнителя — 12", text)
+        self.assertIn("Подтверждённая работа DEMO-101", text)
+        self.assertIn("DEMO-002 — На согласовании", text)
         self.assertEqual(model.complete.call_count, 8)
         self.assertNotIn(REVIEWER, text)
+
+    def test_report_without_chat_does_not_prompt_or_call_the_llm(self):
+        for args in ([], ["--env-file", "missing-settings"]):
+            output = io.StringIO()
+            with patch.dict(os.environ, {}, clear=True), redirect_stdout(output), \
+                    patch("builtins.input", side_effect=AssertionError("Interactive prompt")), \
+                    patch("jira_agent.llm.LLMClient.from_environment", side_effect=AssertionError("LLM")):
+                self.assertEqual(main(args), 0)
+            self.assertIn("Демонстрация прошла.", output.getvalue())
+
+    def test_reader_paging_followups_and_closed_issue(self):
+        chat = TaskChat(self.data, scripted_model([("summary", None), ("person", None),
+                                                  ("detail", 2), ("detail", "DEMO-4")]))
+        self.assertIn("Анна (anna) — 2", chat.reply("Кому распределены задачи?"))
+        chat.reply("Покажи её задачи")
+        self.assertIn("dispatcher", chat.reply("Почему вторая?"))
+        self.assertIn("Дежурство", chat.reply("Почему DEMO-4?"))
+        self.assertEqual(self.wire.searches, [0, 2, 0, 2])
+        self.assertEqual([path.split("/")[-1] for _, path, _, _ in self.wire.calls], ["DEMO-2", "DEMO-4"])
 
     def test_partial_summary_and_model_invented_fact(self):
         for partial in (True, False):
