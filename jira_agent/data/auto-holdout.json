@@ -1,0 +1,62 @@
+{
+  "schema": 1,
+  "holdout_id": "synthetic-auto-assignment",
+  "cases": [
+    {
+      "id": "equal-count-recent-work",
+      "created": "2026-12-05T12:00:00Z",
+      "description": "Отозвать корпоративный VPN после завершения договора",
+      "expected_label": ["revoke", "vpn"],
+      "eligible": ["worker-a", "worker-b"],
+      "acceptable_assignees": ["worker-b"],
+      "expected_sources": ["recent-a", "recent-b"],
+      "history": [
+        {"id": "recent-a", "completion": {"worker": "worker-a", "label": ["revoke", "vpn"],
+          "completed_at": "2026-12-01T10:00:00Z", "confirmed_at": "2026-12-01T11:00:00Z"}},
+        {"id": "recent-b", "completion": {"worker": "worker-b", "label": ["revoke", "vpn"],
+          "completed_at": "2026-12-02T10:00:00Z", "confirmed_at": "2026-12-02T11:00:00Z"}}
+      ]
+    },
+    {
+      "id": "exact-tie-either-worker",
+      "created": "2026-12-05T12:00:00Z",
+      "description": "Сбросить второй фактор MFA после смены телефона",
+      "expected_label": ["reset", "mfa"],
+      "eligible": ["worker-a", "worker-b"],
+      "acceptable_assignees": ["worker-a", "worker-b"],
+      "expected_sources": ["tie-a", "tie-b"],
+      "history": [
+        {"id": "tie-a", "completion": {"worker": "worker-a", "label": ["reset", "mfa"],
+          "completed_at": "2026-12-01T10:00:00Z", "confirmed_at": "2026-12-01T11:00:00Z"}},
+        {"id": "tie-b", "completion": {"worker": "worker-b", "label": ["reset", "mfa"],
+          "completed_at": "2026-12-01T10:00:00Z", "confirmed_at": "2026-12-01T11:00:00Z"}}
+      ]
+    },
+    {
+      "id": "single-confirmed-worker",
+      "created": "2026-12-05T12:00:00Z",
+      "description": "Предоставить доступ к корпоративному VPN новому сотруднику",
+      "expected_label": ["grant", "vpn"],
+      "eligible": ["worker-a"],
+      "acceptable_assignees": ["worker-a"],
+      "expected_sources": ["single-a"],
+      "history": [
+        {"id": "single-a", "completion": {"worker": "worker-a", "label": ["grant", "vpn"],
+          "completed_at": "2026-12-01T10:00:00Z", "confirmed_at": "2026-12-01T11:00:00Z"}}
+      ]
+    },
+    {
+      "id": "manual-late-confirmation",
+      "created": "2026-12-05T12:00:00Z",
+      "description": "Сбросить второй фактор MFA для сотрудника",
+      "expected_label": ["reset", "mfa"],
+      "eligible": ["worker-b"],
+      "acceptable_assignees": [],
+      "expected_sources": [],
+      "history": [
+        {"id": "late-b", "completion": {"worker": "worker-b", "label": ["reset", "mfa"],
+          "completed_at": "2026-12-01T10:00:00Z", "confirmed_at": "2026-12-05T12:00:00Z"}}
+      ]
+    }
+  ]
+}

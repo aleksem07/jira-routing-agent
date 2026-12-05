@@ -90,7 +90,7 @@ def _route(case, classify, selection=None):
     try:
         choice = selection.choose(label, candidates, Budget(monotonic() + 10, 0))
     except DeadlineExceeded:
-        decision = manual("jira_budget_exhausted")
+        decision = manual("llm_budget_exhausted")
     except LLMError as error:
         decision = manual(error.reason)
     else:
@@ -107,11 +107,14 @@ def _measure(cases, classify, *, verifier=None, prices=None, selection=None):
     withheld = defaultdict(Counter)
     discrepancies = []
     latency = []
+    decisions = []
     correct = labels = evidence = llm_calls = metered = input_tokens = output_tokens = 0
-    fully_correct = supported = 0
+    fully_correct = supported = selection_attempts = 0
     for case_number, case in enumerate(cases, start=1):
         started = perf_counter()
         label, sources, decision = _route(case, classify, selection)
+        if selection is not None and sources:
+            selection_attempts += 1
         label_matches = label == case["label"]
         evidence_matches = sources == case["evidence"]
         assignee_matches = decision.get("candidate") in case["acceptable"]
@@ -133,6 +136,7 @@ def _measure(cases, classify, *, verifier=None, prices=None, selection=None):
                 withheld[reason][outcome] += 1
                 decision = manual(reason)
         latency.append((perf_counter() - started) * 1_000)
+        decisions.append(decision.get("candidate"))
 
         checks = []
         if not label_matches:
@@ -186,18 +190,38 @@ def _measure(cases, classify, *, verifier=None, prices=None, selection=None):
                                  reason: dict(fully_correct=counts["fully_correct"], incorrect=counts["incorrect"])
                                  for reason, counts in sorted(withheld.items())
                              })
-    return report
+    if selection is not None:
+        report["selection_attempts"] = selection_attempts
+    return report, decisions
+
+
+def _compare_selections(local, auto):
+    counts = dict.fromkeys(("same_candidate", "different_candidate", "local_only", "auto_only", "both_manual"), 0)
+    for baseline, selected in zip(local, auto):
+        if baseline is None:
+            outcome = "both_manual" if selected is None else "auto_only"
+        elif selected is None:
+            outcome = "local_only"
+        else:
+            outcome = "same_candidate" if baseline == selected else "different_candidate"
+        counts[outcome] += 1
+    return counts
 
 
 def evaluate(cases, *, verifier=None, prices=None, auto_model=None):
     if not cases:
         raise ValueError("An evaluation requires at least one case")
     model = LocalModel()
-    result = {RULES_VERSION: _measure(cases, lexical_label), MODEL_VERSION: _measure(cases, model.classify)}
+    rules, _ = _measure(cases, lexical_label)
+    local, local_choices = _measure(cases, model.classify)
+    result = {RULES_VERSION: rules, MODEL_VERSION: local}
     if verifier is not None:
-        result[MODEL_VERSION + "+llm"] = _measure(cases, model.classify, verifier=verifier, prices=prices)
+        verified, _ = _measure(cases, model.classify, verifier=verifier, prices=prices)
+        result[MODEL_VERSION + "+llm"] = verified
     if auto_model is not None:
-        result[MODEL_VERSION + "+auto"] = _measure(cases, model.classify, selection=AssignmentSelection(auto_model))
+        auto, auto_choices = _measure(cases, model.classify, selection=AssignmentSelection(auto_model))
+        auto["compared_with_local"] = _compare_selections(local_choices, auto_choices)
+        result[MODEL_VERSION + "+auto"] = auto
     return result
 
 

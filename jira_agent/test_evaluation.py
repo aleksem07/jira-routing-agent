@@ -4,6 +4,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import monotonic
 from unittest.mock import patch
 
 from .evaluation import RULES_VERSION, main
@@ -106,6 +107,45 @@ class EvaluationTests(unittest.TestCase):
         auto = results[MODEL_VERSION + "+auto"]
         self.assertEqual((baseline["precision"], auto["precision"], auto["supported_precision"], auto["coverage"]),
                          (0, 1, 1, 0.5))
+        self.assertEqual(auto["compared_with_local"], {
+            "same_candidate": 0, "different_candidate": 1, "local_only": 0, "auto_only": 0, "both_manual": 1,
+        })
+
+    def test_auto_holdout_compares_ties_and_reports_selection_budget(self):
+        fixture = Path(__file__).with_name("data") / "auto-holdout.json"
+        self.data = json.loads(fixture.read_text(encoding="utf-8"))
+        self.env["LLM_BASE_URL"] = "http://127.0.0.1:8000/v1"
+        choices = [{"decision": "assign", "candidate": "C2", "sources": ["S2"]},
+                   {"decision": "assign", "candidate": "C1", "sources": ["S1"]}]
+        with patch("jira_agent.llm.http.client.HTTPConnection") as model:
+            connection = model.return_value
+            reply = connection.getresponse.return_value.__enter__.return_value
+            reply.status = 200
+            reply.read.side_effect = [json.dumps({
+                "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(choice)}}],
+            }).encode() for choice in choices]
+            # Expire the third selection's budget before the transport is started.
+            now = monotonic()
+            with patch("jira_agent.evaluation.monotonic", side_effect=[now, now, now - 11]):
+                results = self.run_evaluation("--auto")
+            self.assertEqual(connection.request.call_count, 2)
+            tie_payload = json.loads(json.loads(connection.request.call_args.args[2])["messages"][1]["content"])
+            first, second = tie_payload["candidates"].values()
+            self.assertEqual(first[0]["completed_at"], second[0]["completed_at"])
+
+        self.connect.assert_not_called()
+        baseline = results[MODEL_VERSION]
+        auto = results[MODEL_VERSION + "+auto"]
+        self.assertEqual(baseline["manual_reasons"], {"no_confirmed_experience": 1, "tie": 1})
+        self.assertEqual(auto["manual_reasons"], {"llm_budget_exhausted": 1, "no_confirmed_experience": 1})
+        self.assertEqual(auto["discrepancies"], [{
+            "case_number": 3, "checks": ["missed_recommendation"], "manual_reason": "llm_budget_exhausted",
+        }])
+        self.assertEqual(auto["selection_attempts"], 3)
+        self.assertEqual(auto["compared_with_local"], {
+            "same_candidate": 1, "different_candidate": 0, "local_only": 1, "auto_only": 1, "both_manual": 1,
+        })
+        self.assertEqual((auto["precision"], auto["supported_precision"], auto["coverage"]), (1, 1, 0.5))
 
     def test_correct_assignee_with_extra_source_loses_strict_credit(self):
         first = self.data["cases"][0]

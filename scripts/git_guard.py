@@ -26,6 +26,7 @@ PUBLIC_FILES = {
     b".githooks/pre-commit", b".githooks/pre-push", b".github/workflows/version.yml",
     b"scripts/git_guard.py", b"scripts/version.py",
     b"jira_agent/data/dataset.json", b"jira_agent/data/expected.json", b"jira_agent/data/holdout.json",
+    b"jira_agent/data/auto-holdout.json",
 }
 # Outgoing checks still read trees that predate the integration guide.
 HISTORICAL_FILES = {b"EVIDENCE.md"}
