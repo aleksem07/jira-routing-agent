@@ -109,6 +109,7 @@ class JiraReader:
         self.port = endpoint.port
         self.path = endpoint.path.rstrip("/")
         self.base_url = base_url.rstrip("/")
+        self.configured_url = base_url  # Operations written by the scheduler use the configured spelling.
         self.completion_field = completion_field
 
     def _get(self, resource, token, budget, **parameters):
