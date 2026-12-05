@@ -127,24 +127,31 @@ class ChatTests(unittest.TestCase):
         self.assertEqual(model.complete.call_count, 8)
         self.assertNotIn(REVIEWER, text)
 
-    def test_console_distinguishes_truncated_plan_and_composition(self):
+    def test_console_keeps_numbered_report_after_truncated_composition(self):
         output = io.StringIO()
         settings = {"LLM_BASE_URL": "http://127.0.0.1:8000/v1", "LLM_MODEL": "synthetic-model"}
         truncated = json.dumps({
             "choices": [{"finish_reason": "length", "message": {"content": "неполный ответ"}}],
         }).encode()
-        plan = json.dumps({
-            "choices": [{"finish_reason": "stop",
-                         "message": {"content": '{"view":"detail","ref":"DEMO-001"}'}}],
-        }).encode()
+
+        def completion(content):
+            return json.dumps({
+                "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(content)}}],
+            }).encode()
 
         with patch.dict(os.environ, settings, clear=True), redirect_stdout(output), \
                 patch("jira_agent.llm.http.client.HTTPConnection") as gateway, \
-                patch("builtins.input", side_effect=["Почему DEMO-002?", "Почему DEMO-001?", "/exit"]):
+                patch("jira_agent.jira_read.JiraReader._request", side_effect=AssertionError("Jira request")), \
+                patch("builtins.input", side_effect=["Почему DEMO-002?", "Кому распределены задачи?",
+                                                     "Почему вторая?", "/exit"]):
             connection = gateway.return_value
             response = connection.getresponse.return_value.__enter__.return_value
             response.status = 200
-            response.read.side_effect = [truncated, plan, truncated]
+            response.read.side_effect = [
+                truncated,
+                completion({"view": "summary", "ref": None}), truncated,
+                completion({"view": "detail", "ref": 2}), completion({"answer": "", "headings": {}}),
+            ]
 
             self.assertEqual(main(["--jira-chat"]), 0)
 
@@ -152,9 +159,13 @@ class ChatTests(unittest.TestCase):
         self.assertEqual(text.count("Модель исчерпала лимит токенов"), 1)
         self.assertNotIn("[1] DEMO-002", text)
         self.assertNotIn("неполный ответ", text)
-        self.assertIn("[1] DEMO-001", text)
-        self.assertIn("Подтверждённая работа DEMO-101", text)
-        self.assertEqual(connection.request.call_count, 3)
+        summary, separator, detail = text.partition("Что известно о назначении\n")
+        self.assertTrue(separator)
+        self.assertIn("Распределение незавершённых задач", summary)
+        self.assertIn("[1] DEMO-001, [2] DEMO-004", summary)
+        self.assertTrue(detail.startswith("[1] DEMO-004\n"))
+        self.assertIn("Подтверждённая работа DEMO-101", detail)
+        self.assertEqual(connection.request.call_count, 5)
 
     def test_report_without_chat_does_not_prompt_or_call_the_llm(self):
         for args in ([], ["--env-file", "missing-settings"]):
