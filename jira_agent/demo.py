@@ -27,14 +27,14 @@ def demonstrations(data):
         db = Path(directory) / "stand.sqlite"
         with closing(MockJira(db, data)) as jira:
             agent = Dispatcher(Router(jira, LocalModel()), jira, jira)
-            normal = agent.handle("EDU-001")
-            assigned = dict(decision=normal, **observe(jira, "EDU-001"))
-            manual = agent.handle("EDU-002")
-            before_human = observe(jira, "EDU-002")
-            jira.manual_assign("EDU-002", "ilya")
+            normal = agent.handle("DEMO-001")
+            assigned = dict(decision=normal, **observe(jira, "DEMO-001"))
+            manual = agent.handle("DEMO-002")
+            before_human = observe(jira, "DEMO-002")
+            jira.manual_assign("DEMO-002", "ilya")
         with closing(MockJira(db, data)) as jira:
-            after_restart = Dispatcher(Router(jira, LocalModel()), jira, jira).handle("EDU-002")
-            after_human = observe(jira, "EDU-002")
+            after_restart = Dispatcher(Router(jira, LocalModel()), jira, jira).handle("DEMO-002")
+            after_human = observe(jira, "DEMO-002")
     passed = (
         assigned["assignee"] == "anna" and assigned["attempts"] == 1
         and normal.get("counts") == {"anna": 3, "ilya": 1}
@@ -45,8 +45,8 @@ def demonstrations(data):
         and after_human == {"assignee": "ilya", "attempts": 0,
                             "effects": [{"actor": "human", "employee": "ilya"}]}
     )
-    return {"passed": passed, "EDU-001": assigned,
-            "EDU-002": {"decision": manual, "before_human": before_human,
+    return {"passed": passed, "DEMO-001": assigned,
+            "DEMO-002": {"decision": manual, "before_human": before_human,
                         "after_human_and_replay": after_human}}
 
 

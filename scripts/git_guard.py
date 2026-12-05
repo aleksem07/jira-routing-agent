@@ -8,11 +8,22 @@ import sys
 from pathlib import Path
 
 PUBLIC_FILES = {
-    b".gitignore", b"AGENTS.md", b"README.md", b"EVIDENCE.md", b"env.example",
+    b".gitignore", b"AGENTS.md", b"README.md", b"INTEGRATION.md", b"env.example",
+    b".agents/skills/LICENSE",
+    b".agents/skills/jira-performance-review/SKILL.md",
+    b".agents/skills/jira-prompts-review/SKILL.md",
+    b".agents/skills/jira-security-review/SKILL.md",
+    b".agents/skills/jira-spec-check/SKILL.md",
+    b".claude/commands/jira-performance-review.md",
+    b".claude/commands/jira-prompts-review.md",
+    b".claude/commands/jira-security-review.md",
+    b".claude/commands/jira-spec-check.md",
     b".githooks/pre-commit", b".githooks/pre-push", b".github/workflows/version.yml",
     b"scripts/git_guard.py", b"scripts/version.py",
-    b"jira_agent/data/dataset.json", b"jira_agent/data/expected.json",
+    b"jira_agent/data/dataset.json", b"jira_agent/data/expected.json", b"jira_agent/data/holdout.json",
 }
+# Outgoing checks still read trees that predate the integration guide.
+HISTORICAL_FILES = {b"EVIDENCE.md"}
 SOURCE_PATH = re.compile(rb"jira_agent/[A-Za-z0-9_]+\.py")
 OBJECT_ID = re.compile(rb"(?:[a-f0-9]{40}|[a-f0-9]{64})")
 
@@ -21,7 +32,7 @@ def git(*args):
     return subprocess.check_output(["git", *args], stderr=subprocess.DEVNULL)
 
 
-def verify_tree(entries, verified_blobs):
+def verify_tree(entries, verified_blobs, public_files=PUBLIC_FILES):
     for entry in entries.split(b"\0"):
         if not entry:
             continue
@@ -29,7 +40,7 @@ def verify_tree(entries, verified_blobs):
         mode, *fields = metadata.split()
         if mode not in {b"100644", b"100755"}:
             raise RuntimeError("The Git tree contains a symlink, submodule or unsupported file mode.")
-        if path not in PUBLIC_FILES and not SOURCE_PATH.fullmatch(path):
+        if path not in public_files and not SOURCE_PATH.fullmatch(path):
             raise RuntimeError("The Git tree contains a path outside the publication allowlist.")
         blob = next(field for field in fields if OBJECT_ID.fullmatch(field))
         if blob in verified_blobs:
@@ -79,8 +90,9 @@ def verify_outgoing():
     commits = {git("rev-parse", "--verify", oid + "^{commit}").strip().decode("ascii")
                for oid in objects}
     verified_blobs = set()
+    history_files = PUBLIC_FILES | HISTORICAL_FILES
     for commit in git("rev-list", *sorted(commits)).decode("ascii").splitlines():
-        verify_tree(git("ls-tree", "-r", "-z", commit), verified_blobs)
+        verify_tree(git("ls-tree", "-r", "-z", commit), verified_blobs, history_files)
 
     # Scan complete reachable history, including changes introduced by a merge.
     revisions = sorted(commits)

@@ -1,0 +1,85 @@
+{
+  "schema": 1,
+  "holdout_id": "synthetic-report-example",
+  "cases": [
+    {
+      "id": "sample-grant",
+      "created": "2026-12-05T12:00:00Z",
+      "description": "Предоставить доступ к корпоративному VPN новому сотруднику",
+      "expected_label": ["grant", "vpn"],
+      "eligible": ["worker-a"],
+      "acceptable_assignees": ["worker-a"],
+      "expected_sources": ["example-grant-a"],
+      "history": [
+        {
+          "id": "example-grant-a",
+          "completion": {
+            "worker": "worker-a",
+            "completed_at": "2026-12-01T10:00:00Z",
+            "confirmed_at": "2026-12-01T11:00:00Z",
+            "label": ["grant", "vpn"]
+          }
+        }
+      ]
+    },
+    {
+      "id": "sample-evidence-gap",
+      "created": "2026-12-05T12:00:00Z",
+      "description": "Отозвать корпоративный ВПН после завершения договора",
+      "expected_label": ["revoke", "vpn"],
+      "eligible": ["worker-a", "worker-b"],
+      "acceptable_assignees": ["worker-a"],
+      "expected_sources": ["example-revoke-a"],
+      "history": [
+        {
+          "id": "example-revoke-a",
+          "completion": {
+            "worker": "worker-a",
+            "completed_at": "2026-12-03T10:00:00Z",
+            "confirmed_at": "2026-12-03T11:00:00Z",
+            "label": ["revoke", "vpn"]
+          }
+        },
+        {
+          "id": "example-revoke-b",
+          "completion": {
+            "worker": "worker-b",
+            "completed_at": "2026-12-02T10:00:00Z",
+            "confirmed_at": "2026-12-02T11:00:00Z",
+            "label": ["revoke", "vpn"]
+          }
+        }
+      ]
+    },
+    {
+      "id": "sample-late-confirmation",
+      "created": "2026-12-05T12:00:00Z",
+      "description": "Сбросить второй фактор MFA после смены телефона",
+      "expected_label": ["reset", "mfa"],
+      "eligible": ["worker-b"],
+      "acceptable_assignees": [],
+      "expected_sources": [],
+      "history": [
+        {
+          "id": "example-reset-late",
+          "completion": {
+            "worker": "worker-b",
+            "completed_at": "2026-12-04T10:00:00Z",
+            "confirmed_at": "2026-12-06T11:00:00Z",
+            "label": ["reset", "mfa"]
+          }
+        }
+      ]
+    },
+    {
+      "id": "sample-unclear",
+      "created": "2026-12-05T12:00:00Z",
+      "description": "Отозвать или выдать доступ к VPN",
+      "expected_label": null,
+      "eligible": ["worker-a"],
+      "acceptable_assignees": [],
+      "expected_sources": [],
+      "history": []
+    }
+  ]
+}

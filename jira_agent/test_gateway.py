@@ -15,7 +15,7 @@ READERS = ["router", "manager"]
 
 def historical(key, user, closed, **fields):
     row = {
-        "key": key, "project": "EDU", "closed": closed, "text": "synthetic history",
+        "key": key, "project": "DEMO", "closed": closed, "text": "synthetic history",
         "readers": list(READERS), "changes": [{"at": 1, "employee": user}],
         "worklogs": [{"id": "w", "at": 2, "recorded": 4, "employee": user,
                       "kind": "completed", "readers": list(READERS)}],
@@ -28,7 +28,7 @@ class GatewayTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.path = Path(temp.name) / "mock.sqlite"
-        issue = dict(key="NEW", project="EDU", created=10, text="synthetic", eligible=["A", "B"])
+        issue = dict(key="NEW", project="DEMO", created=10, text="synthetic", eligible=["A", "B"])
         self.data = {
             "people": [dict(id=u, name=u, active=True, group=True) for u in ("A", "B")],
             "issues": [issue, dict(issue, key="FAIL", fail_page=1), dict(issue, key="FOREIGN", project="X")],

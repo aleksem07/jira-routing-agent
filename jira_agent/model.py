@@ -1,4 +1,4 @@
-"""Локальная классификация коротких описаний работ в учебной очереди ИБ.
+"""Локальная классификация коротких описаний работ для очереди ИБ.
 
 Две независимые TF-IDF-модели ближайшего примера предсказывают операцию и
 систему. Прототипы описывают виды работ, не содержат заявок или сотрудников.
@@ -131,30 +131,42 @@ def _indices():
     return _PrototypeIndex(_ACTIONS), _PrototypeIndex(_SYSTEMS)
 
 
+def _lexical_features(text):
+    if not isinstance(text, str) or not text.strip() or len(text) > 800:
+        return None
+    normalized = _normalize(text)
+    if _ABSTAIN.search(normalized):
+        return None
+    tokens = _tokens(normalized)
+    # Незнакомые латинские имена могут обозначать другую систему,
+    # например «удалённый доступ в CloudDesk». Такое уточняет дежурный.
+    if any(re.search("[a-z]", token) and token not in _ACTIONS + _SYSTEMS for token in tokens):
+        return None
+    if re.search(r"удаленн\w*\s+доступ\w*\s+(?:к|в|через)\s+", normalized):
+        return None
+    actions = set(tokens).intersection(_ACTIONS)
+    systems = set(tokens).intersection(_SYSTEMS)
+    if len(actions) != 1 or len(systems) != 1:
+        return None
+    pair = next(iter(actions)), next(iter(systems))
+    return (pair, tokens) if pair in SUPPORTED_LABELS else None
+
+
+def lexical_label(text):
+    features = _lexical_features(text)
+    return features[0] if features is not None else None
+
+
 class LocalModel:
     """Возвращает только поддержанную пару (операция, система) либо None."""
 
     version = MODEL_VERSION
 
     def classify(self, text: str):
-        if not isinstance(text, str) or not text.strip() or len(text) > 800:
+        features = _lexical_features(text)
+        if features is None:
             return None
-        normalized = _normalize(text)
-        if _ABSTAIN.search(normalized):
-            return None
-        tokens = _tokens(normalized)
-        # Незнакомые латинские имена могут обозначать другую систему,
-        # например «удалённый доступ в CloudDesk». Такое уточняет дежурный.
-        if any(re.search("[a-z]", token) and token not in _ACTIONS + _SYSTEMS for token in tokens):
-            return None
-        if re.search(r"удаленн\w*\s+доступ\w*\s+(?:к|в|через)\s+", normalized):
-            return None
-        actions = set(tokens).intersection(_ACTIONS)
-        systems = set(tokens).intersection(_SYSTEMS)
-        if len(actions) != 1 or len(systems) != 1:
-            return None
+        label, tokens = features
         action_index, system_index = _indices()
         pair = action_index.predict(tokens), system_index.predict(tokens)
-        if pair not in SUPPORTED_LABELS or pair[0] not in actions or pair[1] not in systems:
-            return None
-        return pair
+        return pair if pair == label else None

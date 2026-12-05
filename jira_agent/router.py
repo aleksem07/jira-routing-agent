@@ -39,6 +39,24 @@ def manual(reason: str) -> dict:
     return {"status": "manual", "reason": reason}
 
 
+def rank_votes(votes):
+    if not votes:
+        return manual("no_confirmed_experience")
+    ranks = {who: (len(items), max(item[2] for item in items))
+             for who, items in votes.items()}
+    best = max(ranks.values())
+    winners = [who for who, rank in ranks.items() if rank == best]
+    if len(winners) != 1:
+        return manual("tie")
+    winner = winners[0]
+    return {
+        "status": "prepared", "reason": "confirmed_experience", "candidate": winner,
+        "counts": {who: rank[0] for who, rank in ranks.items()},
+        "evidence": [[card, ref] for card, ref, _ in votes[winner]],
+        "sources": [[card, ref, who] for who, items in votes.items() for card, ref, _ in items],
+    }
+
+
 def completed_work(card: dict, cutoff: int):
     """Return one vote only when the eligible work records identify one worker."""
     closed = card["closed"]
@@ -61,7 +79,7 @@ def completed_work(card: dict, cutoff: int):
 
 
 class Router:
-    def __init__(self, source: JiraReader, model: Model, *, project: str = "EDU",
+    def __init__(self, source: JiraReader, model: Model, *, project: str = "DEMO",
                  page_size: int = 8, max_pages: int = 64):
         if min(page_size, max_pages) < 1:
             raise ValueError("Positive pagination limits required")
@@ -101,8 +119,11 @@ class Router:
         raise HistoryIncomplete
 
     def propose(self, key: str) -> dict:
-        """Read-only operation, also used without any writer in the company pilot."""
-        issue = self.source.issue(key)
+        return self.propose_snapshot(self.source.issue(key))
+
+    def propose_snapshot(self, issue: dict) -> dict:
+        """Use the same issue snapshot as the caller's optional classification check."""
+        key = issue["key"]
         if issue["project"] != self.project:
             return manual("outside_project")
         if issue["assignee"] is not None or issue["version"] != 0:
@@ -130,24 +151,10 @@ class Router:
         except HistoryIncomplete:
             return manual("history_incomplete")
 
-        if not votes:
-            return manual("no_confirmed_experience")
-        ranks = {who: (len(items), max(item[2] for item in items))
-                 for who, items in votes.items()}
-        best = max(ranks.values())
-        winners = [who for who, rank in ranks.items() if rank == best]
-        if len(winners) != 1:
-            return manual("tie")
-        winner = winners[0]
-        return {
-            "status": "prepared", "reason": "confirmed_experience",
-            "candidate": winner, "version": issue["version"], "label": list(label),
-            "history_revision": revision,
-            "counts": {who: rank[0] for who, rank in ranks.items()},
-            "evidence": [[card, log] for card, log, _ in votes[winner]],
-            "sources": [[card, log, who] for who, items in votes.items()
-                        for card, log, _ in items],
-        }
+        result = rank_votes(votes)
+        if result["status"] == "prepared":
+            result.update(version=issue["version"], label=list(label), history_revision=revision)
+        return result
 
     def explain(self, decision: dict, viewer: str = "manager") -> dict:
         """Render a decision with fresh access checks, including losing votes."""

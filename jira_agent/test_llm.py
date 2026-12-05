@@ -1,6 +1,5 @@
 import io
 import json
-import re
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -8,7 +7,8 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from .__main__ import main
-from .llm import LLMClassifier, _read_env_file
+from .demo import load_data
+from .llm import LLMClassifier
 
 
 def completion(payload, **choice_fields):
@@ -43,7 +43,7 @@ class LLMTests(unittest.TestCase):
 
     def test_confirmed_label_keeps_the_candidate_and_sends_only_the_description(self):
         self.response.read.return_value = completion({"label": "revoke_vpn"})
-        report = self.preview("EDU-001")
+        report = self.preview("DEMO-001")
         self.assertEqual(report["llm"], "confirmed")
         self.assertEqual(report["proposal"]["candidate"], "anna")
         self.connect.assert_called_once_with("example.test", None, timeout=30)
@@ -53,8 +53,57 @@ class LLMTests(unittest.TestCase):
         self.assertNotIn("Authorization", headers)
         request = json.loads(body)
         self.assertNotIn("tools", request)
+        self.assertEqual([message["role"] for message in request["messages"]], ["system", "user"])
         self.assertEqual(set(json.loads(request["messages"][1]["content"])), {"description"})
-        self.assertNotIn("EDU-001", body.decode())
+        self.assertNotIn("DEMO-001", body.decode())
+
+    def test_public_template_configures_a_loopback_model_without_a_key(self):
+        template = Path(__file__).resolve().parents[1] / "env.example"
+        entries = [line.removeprefix("# ") for line in template.read_text(encoding="utf-8").splitlines()
+                   if line.startswith("# LLM_")]
+        self.assertCountEqual([entry.split("=", 1)[0] for entry in entries], self.settings)
+        self.assertIn("LLM_API_KEY=", entries)
+        self.response.read.return_value = text_completion("OK")
+        output = io.StringIO()
+        with TemporaryDirectory() as directory:
+            settings = Path(directory) / "settings.txt"
+            settings.write_text("\n".join(entries), encoding="utf-8")
+            with patch("jira_agent.llm.http.client.HTTPConnection", return_value=self.connection) as connect, \
+                    redirect_stdout(output):
+                self.assertEqual(main(["--env-file", str(settings), "--ask", "OK"]), 0)
+        connect.assert_called_once_with("127.0.0.1", 8000, timeout=30)
+        self.connect.assert_not_called()
+        method, path, _, headers = self.connection.request.call_args.args
+        self.assertEqual((method, path), ("POST", "/v1/chat/completions"))
+        self.assertNotIn("Authorization", headers)
+        self.assertEqual(output.getvalue(), "OK\n")
+
+    def test_bidi_controls_and_tags_go_to_manual_review_without_llm_or_jira_writes(self):
+        self.response.read.return_value = completion({"label": "revoke_vpn"})
+        codepoints = (0x061C, 0x200E, 0x200F, *range(0x202A, 0x202F),
+                      *range(0x2066, 0x206A), 0xE0000, 0xE0001, 0xE0061, 0xE007F)
+        for codepoint in codepoints:
+            with self.subTest(codepoint=f"U+{codepoint:04X}"):
+                data = load_data()
+                issue = next(issue for issue in data["issues"] if issue["key"] == "DEMO-001")
+                issue["text"] += " " + chr(codepoint)
+                with patch("jira_agent.__main__.load_data", return_value=data):
+                    report = self.preview("DEMO-001")
+                self.assertEqual(report["llm"], "llm_hidden_unicode")
+                self.assertEqual(report["proposal"], {"status": "manual", "reason": "llm_hidden_unicode"})
+                self.connect.assert_not_called()
+                self.connection.request.assert_not_called()
+
+    def test_other_invisible_characters_still_allow_llm_confirmation(self):
+        self.response.read.return_value = completion({"label": "revoke_vpn"})
+        data = load_data()
+        issue = next(issue for issue in data["issues"] if issue["key"] == "DEMO-001")
+        issue["text"] += " \u200b\u2764\ufe0f"
+        with patch("jira_agent.__main__.load_data", return_value=data):
+            report = self.preview("DEMO-001")
+        self.assertEqual(report["llm"], "confirmed")
+        self.assertEqual(report["proposal"]["candidate"], "anna")
+        self.connection.request.assert_called_once()
 
     def test_terminal_request_accepts_text_and_stdin_without_loading_jira(self):
         prompt = "Ответь одним словом"
@@ -162,7 +211,7 @@ class LLMTests(unittest.TestCase):
                                 encoding="utf-8")
             output = io.StringIO()
             with redirect_stdout(output), patch.dict("os.environ", {"LLM_API_KEY": "synthetic-other-key"}, clear=True):
-                self.assertEqual(main(["--env-file", str(settings), "--llm", "--preview", "EDU-001"]), 0)
+                self.assertEqual(main(["--env-file", str(settings), "--llm", "--preview", "DEMO-001"]), 0)
             self.assertEqual(json.loads(output.getvalue())["llm"], "confirmed")
             self.assertNotIn("Authorization", self.connection.request.call_args.args[3])
 
@@ -190,7 +239,7 @@ class LLMTests(unittest.TestCase):
         marker = "synthetic-authorization-marker"
         self.settings["LLM_API_KEY"] = marker
         self.response.read.return_value = completion({"label": "revoke_vpn"})
-        report = self.preview("EDU-001")
+        report = self.preview("DEMO-001")
         self.assertEqual(report["llm"], "confirmed")
         self.connect.assert_called_once_with("example.test", None, timeout=30)
         self.connection.request.assert_called_once()
@@ -201,47 +250,51 @@ class LLMTests(unittest.TestCase):
         self.assertNotIn(marker.encode(), body)
         self.assertNotIn(marker, json.dumps(report))
 
-    def test_public_template_has_example_settings_without_a_key(self):
-        template = Path(__file__).resolve().parents[1] / "env.example"
-        self.assertFalse(template.is_symlink())
-        lines = template.read_text(encoding="utf-8-sig").splitlines()
-        assignments = [line for line in lines if line.strip() and not line.lstrip().startswith("#")]
-        self.assertEqual(len(assignments), len(self.settings))
-        settings = _read_env_file(template)
-        self.assertEqual(settings.keys(), self.settings.keys())
-        key = settings["LLM_API_KEY"]
-        self.assertTrue(not key or re.fullmatch(r"<[A-Za-z][A-Za-z _-]*>", key) is not None,
-                        "env.example must leave the API key empty or use a placeholder in angle brackets")
-        if settings["LLM_BASE_URL"] or settings["LLM_MODEL"]:
-            try:
-                LLMClassifier(settings["LLM_BASE_URL"], settings["LLM_MODEL"])
-            except ValueError:
-                self.fail("env.example must provide a valid example endpoint and model together")
-
     def test_rejects_disagreement_and_untrusted_output(self):
         for reply, reason in [
             (completion({"label": "grant_vpn"}), "llm_disagreement"),
             (completion({"label": "manual"}), "llm_disagreement"),
             (completion({"label": "revoke_vpn", "assignee": "anna"}), "llm_invalid_response"),
             (completion({"label": ["revoke_vpn"]}), "llm_invalid_response"),
+            (text_completion('{"label":"revoke_vpn","label":"revoke_vpn"}'), "llm_invalid_response"),
             (completion({"label": "revoke_vpn"}, finish_reason="length"), "llm_invalid_response"),
             (b"{" * 16_385, "llm_invalid_response"),
         ]:
             with self.subTest(reason=reason, size=len(reply)):
                 self.response.read.return_value = reply
-                report = self.preview("EDU-001")
+                report = self.preview("DEMO-001")
                 self.assertEqual(report["proposal"], {"status": "manual", "reason": reason})
+
+    def test_rejects_tool_calls_even_with_matching_label(self):
+        reply = {
+            "finish_reason": "stop",
+            "message": {
+                "content": json.dumps({"label": "revoke_vpn"}),
+                "tool_calls": [{
+                    "id": "test-effect",
+                    "type": "function",
+                    "function": {"name": "assign", "arguments": "{}"},
+                }],
+            },
+        }
+        self.response.read.return_value = json.dumps({"choices": [reply]}).encode()
+
+        report = self.preview("DEMO-001")
+
+        self.connection.request.assert_called_once()
+        self.assertEqual(report["llm"], "llm_invalid_response")
+        self.assertEqual(report["proposal"], {"status": "manual", "reason": "llm_invalid_response"})
 
     def test_service_timeout_or_redirect_does_not_confirm_a_candidate(self):
         self.connection.request.side_effect = TimeoutError
-        self.assertEqual(self.preview("EDU-001")["llm"], "llm_unavailable")
+        self.assertEqual(self.preview("DEMO-001")["llm"], "llm_unavailable")
         self.connection.request.side_effect = None
         self.response.status = 302
-        self.assertEqual(self.preview("EDU-001")["llm"], "llm_unavailable")
+        self.assertEqual(self.preview("DEMO-001")["llm"], "llm_unavailable")
         self.assertEqual(self.connect.call_count, 2)
 
     def test_incomplete_history_stays_in_manual_review_without_a_model_call(self):
-        report = self.preview("EDU-002")
+        report = self.preview("DEMO-002")
         self.assertEqual(report["llm"], "not_needed")
         self.assertEqual(report["proposal"]["reason"], "history_incomplete")
         self.connect.assert_not_called()

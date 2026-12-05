@@ -8,13 +8,13 @@ from .model import LocalModel
 from .router import Dispatcher, Router, completed_work
 
 
-KEY = "EDU-T"
+KEY = "DEMO-T"
 AUDIENCE = ["router", "manager"]
 
 
 def historical(key, who, closed):
     return {
-        "key": key, "project": "EDU", "closed": closed, "text": "Отозвать VPN",
+        "key": key, "project": "DEMO", "closed": closed, "text": "Отозвать VPN",
         "readers": list(AUDIENCE), "changes": [{"at": 1, "employee": who}],
         "worklogs": [{"id": key + "-W", "at": closed - 1, "recorded": closed,
                       "employee": who, "kind": "completed", "readers": list(AUDIENCE)}],
@@ -25,10 +25,10 @@ def dataset():
     return {
         "people": [{"id": who, "name": who, "active": True, "group": True}
                    for who in ("anna", "ilya")],
-        "issues": [{"key": KEY, "project": "EDU", "created": 100,
+        "issues": [{"key": KEY, "project": "DEMO", "created": 100,
                     "text": "Отозвать VPN", "eligible": ["anna", "ilya"]}],
-        "history": [historical("EDU-H1", "anna", 15),
-                    historical("EDU-H2", "anna", 25), historical("EDU-H3", "ilya", 30)],
+        "history": [historical("DEMO-H1", "anna", 15),
+                    historical("DEMO-H2", "anna", 25), historical("DEMO-H3", "ilya", 30)],
     }
 
 
@@ -63,9 +63,9 @@ class RouterTests(unittest.TestCase):
         card["readers"] = ["router"]
         log = self.data["history"][1]["worklogs"][0]
         log["readers"] = ["router"]
-        late = historical("EDU-LATE", "anna", 70)
+        late = historical("DEMO-LATE", "anna", 70)
         late["worklogs"][0]["recorded"] = 101
-        self.data["history"] += [late, historical("EDU-FUTURE", "anna", 101)]
+        self.data["history"] += [late, historical("DEMO-FUTURE", "anna", 101)]
         gateway, agent = self.open()
         decision = agent.handle(KEY)
         self.assertEqual(decision["counts"], {"ilya": 1})
@@ -152,6 +152,18 @@ class RouterTests(unittest.TestCase):
             self.assertEqual(send.call_count, 1)
         self.assertEqual(gateway.effects(KEY), [])
 
+    def test_restart_after_claim_before_send_keeps_original_operation_unknown(self):
+        gateway, agent = self.open()
+        proposal = dict(agent.router.propose(KEY), operation_id="synthetic-operation")
+        gateway.reserve(KEY, proposal)
+        self.assertTrue(gateway.claim(KEY))
+        reopened, restarted = self.open()
+        report = restarted.handle(KEY)
+        self.assertEqual(report, {"status": "unknown", "reason": "awaiting_operation_receipt"})
+        self.assertEqual(reopened.decision(KEY)["operation_id"], proposal["operation_id"])
+        self.assertEqual(reopened.attempts(KEY), 0)
+        self.assertEqual(reopened.effects(KEY), [])
+
     def test_page_budget(self):
         gateway, agent = self.open(max_pages=1)
         self.assertEqual(agent.handle(KEY)["reason"], "history_incomplete")
@@ -184,7 +196,7 @@ class RouterTests(unittest.TestCase):
         report = agent.handle(KEY)
         for employee, count in report["counts"].items():
             self.assertEqual(len(report["sources_by_employee"][employee]), count)
-        self.assertEqual(report["sources_by_employee"]["ilya"], [["EDU-H3", "EDU-H3-W"]])
+        self.assertEqual(report["sources_by_employee"]["ilya"], [["DEMO-H3", "DEMO-H3-W"]])
 
     def test_revocation_during_pagination(self):
         gateway, agent = self.open()
@@ -192,7 +204,7 @@ class RouterTests(unittest.TestCase):
 
         def moving_page(key, offset, limit):
             if offset == 1:
-                gateway.revoke("EDU-H1")
+                gateway.revoke("DEMO-H1")
             return page(key, offset, limit)
 
         with patch.object(gateway, "history_page", side_effect=moving_page):
@@ -204,7 +216,7 @@ class RouterTests(unittest.TestCase):
         assign = gateway.assign
 
         def revoke_before_commit(*args):
-            gateway.revoke("EDU-H3")  # Losing vote also invalidates the plan.
+            gateway.revoke("DEMO-H3")  # Losing vote also invalidates the plan.
             return assign(*args)
 
         with patch.object(gateway, "assign", side_effect=revoke_before_commit):
