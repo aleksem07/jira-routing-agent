@@ -1,6 +1,39 @@
 """Routing decision facts shared between the scheduler and the read-only chat."""
 
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urlsplit
+
+
+def _queue_key(url, project):
+    endpoint = urlsplit(url)
+    host = endpoint.hostname
+    if not host or endpoint.scheme != "https" or endpoint.username is not None or endpoint.query or endpoint.fragment:
+        raise ValueError("Invalid Jira queue URL")
+    authority = f"[{host}]" if ":" in host else host
+    if endpoint.port not in (443, None):
+        authority += f":{endpoint.port}"
+    return f"https://{authority}{endpoint.path.rstrip('/')}|{project}"
+
+
+class JournalQueue:
+    """Write one queue key and look up historical spellings without rewriting audit rows."""
+
+    def __init__(self, database, url, project):
+        self.key = _queue_key(url, project)
+        aliases = {self.key}
+        if database is not None:
+            scoped_tables = {"operations", "manual_reviews", "decision_sources", "mcp_assignments",
+                             "manual_resolutions", "cursors", "receipt_cursors", "assignment_deferrals"}
+            tables = {name for name, in database.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            for table in sorted(scoped_tables & tables):
+                for spelling, in database.execute(f"SELECT DISTINCT scope FROM {table}"):
+                    if not isinstance(spelling, str):
+                        continue
+                    old_url, _, old_project = spelling.rpartition("|")
+                    if old_project == project and _queue_key(old_url, project) == self.key:
+                        aliases.add(spelling)
+        self.aliases = tuple(sorted(aliases))
+        self.matches = "scope IN (" + ",".join("?" for _ in self.aliases) + ")"
 
 
 def issue_version(updated):

@@ -22,6 +22,7 @@ REASONS = {
     "no_confirmed_experience": "нет подтверждённого опыта",
     "tie": "равны и счёт, и время завершения",
     "llm_manual": "LLM передала заявку на ручной разбор",
+    "llm_rank_disagreement": "выбор LLM расходится с подтверждённым опытом",
     "llm_unavailable": "шлюз LLM недоступен",
     "llm_invalid_response": "неверный ответ LLM",
 }
@@ -115,14 +116,16 @@ def main(argv=None):
                              f"до {MAX_TERMINAL_OUTPUT_TOKENS})")
     parser.add_argument("--env-file", metavar="ПУТЬ", help="файл настроек для режима с LLM")
     args = parser.parse_args(argv)
-    if args.llm and not args.preview:
+    if args.preview is not None and not args.preview.strip():
+        parser.error("--preview требует непустой ключ заявки")
+    if args.llm and args.preview is None:
         parser.error("--llm используется вместе с --preview")
     if args.max_tokens is not None:
         if args.ask is None and not args.chat:
             parser.error("--max-tokens используется вместе с --ask или --chat")
         if not 1 <= args.max_tokens <= MAX_TERMINAL_OUTPUT_TOKENS:
             parser.error(f"--max-tokens принимает целое число от 1 до {MAX_TERMINAL_OUTPUT_TOKENS}")
-    if args.env_file is not None and (args.offline_demo or (args.preview and not args.llm)):
+    if args.env_file is not None and (args.offline_demo or (args.preview is not None and not args.llm)):
         parser.error("--env-file используется в режиме с LLM")
     if args.chat or args.jira_chat or args.ask is not None:
         if args.json:
@@ -145,7 +148,7 @@ def main(argv=None):
         reply = _print_reply(client, [{"role": "user", "content": prompt}], max_tokens)
         return 0 if reply is not None else 1
     data = load_data()
-    if args.preview:
+    if args.preview is not None:
         with closing(MockJira(":memory:", data)) as jira:
             router = Router(jira, LocalModel())
             try:

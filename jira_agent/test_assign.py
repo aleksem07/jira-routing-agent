@@ -45,13 +45,17 @@ class AssignmentWire(Wire):
         url = urlsplit(uri)
         if url.path == "/jira/rest/api/2/search":
             token = headers["Authorization"].removeprefix("Bearer ")
-            assert token == READER
+            assert token == OPERATOR
             params = parse_qs(url.query)
             self.calls.append((method, url.path, token, params))
             jql = params["jql"][0]
+            visible = {key for key in self.issues if (token, "issue/" + key) not in self.denied}
+            if " AND key in (" in jql:
+                requested = jql.split(" AND key in (")[1].removesuffix(")").split(",")
+                return 200, {"issues": [{"key": key} for key in requested if key in visible]}
             after = jql.partition(' AND key > "')[2].partition('"')[0]
             lower = int(after.split("-")[1]) if after else 0
-            keys = sorted(self.issues, key=lambda key: int(key.split("-")[1]))
+            keys = sorted(visible, key=lambda key: int(key.split("-")[1]))
             rows = [{"key": key} for key in keys if int(key.split("-")[1]) > lower
                     and self.issues[key]["fields"]["status"]["id"] == "1"
                     and self.issues[key]["fields"]["assignee"] is None]
@@ -146,7 +150,7 @@ class AssignmentTests(unittest.TestCase):
                 with patch("jira_agent.llm_limit.time", return_value=1059.75):
                     self.assertEqual(restarted.once(), [deferred])
                 self.assertEqual([(role, path) for _, path, role, _ in wire.calls],
-                                 [(READER, "/jira/rest/api/2/search")])
+                                 [(OPERATOR, "/jira/rest/api/2/search")])
                 self.assertEqual(self.reply.call_count, 20)
                 self.assertEqual(stored.execute("SELECT last_key FROM cursors").fetchone(), ("DEMO-119",))
                 with patch("jira_agent.llm_limit.time", return_value=1060):
@@ -383,6 +387,9 @@ class AssignmentTests(unittest.TestCase):
                     (worker.scope, f"DEMO-{index}", "1", "anna", op)
                     for index, op in enumerate(ops, 1)
                 ))
+            for index in range(2, len(ops) + 1):
+                key = f"DEMO-{index}"
+                wire.issues.setdefault(key, issue(key, str(index), status="6"))
             statements = []
             worker.db.set_trace_callback(statements.append)
             first = worker.once()

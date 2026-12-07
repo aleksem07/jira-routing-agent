@@ -83,6 +83,17 @@ class ChatTests(unittest.TestCase):
         self.reader.connection = lambda timeout: self.wire.connection(self.reader.host, None, timeout)
         self.data = ChatData(self.reader, REVIEWER, "DEMO", "")
 
+    def test_person_reference_must_agree_with_question_and_previous_selection(self):
+        model = scripted_model([("person", "ilya"), ("person", "anna"), ("person", None), ("person", "anna")])
+        chat = TaskChat(DemoChatData(), model)
+        with self.assertRaises(Clarify):
+            chat.reply("Какие задачи у Анны Смирновой?")
+        self.assertEqual(model.complete.call_count, 1)
+        self.assertIn("Анна Смирнова (anna)", chat.reply("Какие задачи у Анны Смирновой?"))
+        self.assertIn("Анна Смирнова (anna)", chat.reply("Покажи её задачи"))
+        with self.assertRaises(Clarify):
+            chat.reply("Какие задачи у ilya?")
+
     def test_console_uses_demo_queue_and_configured_llm(self):
         model = scripted_model([("summary", None), ("detail", "DEMO-001"), ("person", None), ("waiting", None)])
         output = io.StringIO()

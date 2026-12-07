@@ -5,7 +5,7 @@ from time import monotonic
 from uuid import uuid4
 
 from .jira_read import Budget, DeadlineExceeded, DeadlineRunner, ISSUE_KEY, JiraError
-from .journal import issue_version as jira_version, prepare_journal
+from .journal import JournalQueue, issue_version as jira_version, prepare_journal
 from .llm import BIDI_CONTROLS_OR_TAGS, CompletionTruncated, LLMError
 from .llm_limit import deferred_model_wait, reserve_model_call
 from .router import manual
@@ -50,7 +50,8 @@ class AssignmentWorker:
         self.token = actor_token
         self.db = database
         self.mcp = mcp
-        self.scope = self.settings.base_url + "|" + self.settings.project
+        self.queue = JournalQueue(database, self.settings.base_url, self.settings.project)
+        self.scope = self.queue.key
         with database:
             prepare_journal(database)
             database.execute("""CREATE TABLE IF NOT EXISTS operations (
@@ -130,11 +131,12 @@ class AssignmentWorker:
         if self.settings.mode() != "auto":
             return manual("pilot_disabled")
         budget = self.budget()
-        pending = self.db.execute("SELECT op FROM operations "
-                                  "WHERE scope=? AND issue=? AND state='pending'", (self.scope, key)).fetchone()
+        pending = self.db.execute(
+            f"SELECT op FROM operations WHERE {self.queue.matches} AND issue=? AND state='pending'",
+            (*self.queue.aliases, key)).fetchone()
         if pending:
             return {"status": "unknown", "operation": pending[0], "reason": "manual_review_required"}
-        retry_after = deferred_model_wait(self.db, self.scope, key, self.mcp.actor)
+        retry_after = deferred_model_wait(self.db, self.queue, key, self.mcp.actor)
         if retry_after is not None:
             return {"status": "deferred", "reason": "llm_rate_limit", "retry_after_seconds": retry_after}
         initial_remaining = budget.remaining
@@ -161,8 +163,8 @@ class AssignmentWorker:
                                 (self.scope, key, version, reason))
             return manual(reason)
 
-        existing = self.db.execute("SELECT state FROM operations WHERE scope=? AND issue=? AND version=?",
-                                   (self.scope, key, version)).fetchone()
+        existing = self.db.execute(f"SELECT state FROM operations WHERE {self.queue.matches} AND issue=? AND version=?",
+                                   (*self.queue.aliases, key, version)).fetchone()
         if existing:
             return handoff("previous_operation_" + existing[0])
         try:
@@ -206,13 +208,13 @@ class AssignmentWorker:
             inserted = self.db.execute(
                 "INSERT OR IGNORE INTO operations "
                 "SELECT ?,?,?,?,?,'pending' WHERE NOT EXISTS "
-                "(SELECT 1 FROM operations WHERE scope=? AND issue=? AND state='pending')",
-                (self.scope, key, version, worker, op, self.scope, key)).rowcount
+                f"(SELECT 1 FROM operations WHERE {self.queue.matches} AND issue=? AND (state='pending' OR version=?))",
+                (self.scope, key, version, worker, op, *self.queue.aliases, key, version)).rowcount
             if not inserted:
                 return {"status": "in_progress"}
             self.db.execute("INSERT INTO mcp_assignments VALUES(?,?,?)", (self.scope, op, self.mcp.actor))
-            self.db.execute("DELETE FROM manual_reviews WHERE scope=? AND issue=? AND version=?",
-                            (self.scope, key, version))
+            self.db.execute(f"DELETE FROM manual_reviews WHERE {self.queue.matches} AND issue=? AND version=?",
+                            (*self.queue.aliases, key, version))
             for source, _ in selected:
                 self.db.execute("INSERT INTO decision_sources VALUES(?,?,?,?,?,?)",
                                 (self.scope, op, source.key, source.id, source.updated.isoformat(),
@@ -242,13 +244,15 @@ class AssignmentWorker:
         return handoff(reason, unsent_op=op)
 
     def pending_batch(self):
-        cursor = self.db.execute("SELECT last_rowid FROM receipt_cursors WHERE scope=?", (self.scope,)).fetchone()
+        cursor = self.db.execute(
+            f"SELECT last_rowid FROM receipt_cursors WHERE {self.queue.matches} ORDER BY scope=? DESC, last_rowid LIMIT 1",
+            (*self.queue.aliases, self.scope)).fetchone()
         last = cursor[0] if cursor else 0
-        query = ("SELECT rowid,issue,op FROM operations WHERE scope=? AND state='pending' "
+        query = (f"SELECT rowid,issue,op FROM operations WHERE {self.queue.matches} AND state='pending' "
                  "AND rowid>? ORDER BY rowid LIMIT ?")
-        rows = self.db.execute(query, (self.scope, last, MAX_PENDING_PER_PASS)).fetchall()
+        rows = self.db.execute(query, (*self.queue.aliases, last, MAX_PENDING_PER_PASS)).fetchall()
         if not rows and last:
-            rows = self.db.execute(query, (self.scope, 0, MAX_PENDING_PER_PASS)).fetchall()
+            rows = self.db.execute(query, (*self.queue.aliases, 0, MAX_PENDING_PER_PASS)).fetchall()
         return rows
 
     def once(self):
@@ -263,7 +267,8 @@ class AssignmentWorker:
         if pending:
             with self.db:
                 self.db.execute("INSERT OR REPLACE INTO receipt_cursors VALUES(?,?)", (self.scope, pending[-1][0]))
-        cursor = self.db.execute("SELECT last_key FROM cursors WHERE scope=?", (self.scope,)).fetchone()
+        cursor = self.db.execute(f"SELECT last_key FROM cursors WHERE {self.queue.matches} "
+                                 "ORDER BY scope=? DESC, last_key LIMIT 1", (*self.queue.aliases, self.scope)).fetchone()
         last = cursor[0] if cursor else ""
         settings = self.settings
         query = (f'project="{settings.project}" AND issuetype={settings.issue_type} '
@@ -272,7 +277,7 @@ class AssignmentWorker:
             if not ISSUE_KEY.fullmatch(last):
                 raise ValueError("Invalid queue cursor")
             query += f' AND key > "{last}"'
-        page = self.reader._get("search", settings.reader_token, self.budget(),
+        page = self.reader._get("search", self.token, self.budget(),
                                 jql=query + " ORDER BY key ASC", fields="key", maxResults=MAX_QUEUE_PAGE_SIZE)
         keys = [row["key"] for row in page["issues"]]
         if len(keys) > MAX_QUEUE_PAGE_SIZE or len(set(keys)) != len(keys):
@@ -294,8 +299,26 @@ class AssignmentWorker:
                 self.db.execute("INSERT OR REPLACE INTO cursors VALUES(?,?)", (self.scope, key))
         if not keys:
             with self.db:
-                self.db.execute("DELETE FROM cursors WHERE scope=?", (self.scope,))
-        return results
+                self.db.execute(f"DELETE FROM cursors WHERE {self.queue.matches}", self.queue.aliases)
+        if len(results) == 1 and results[0]["status"] == "deferred":
+            # This key just came from the operator's open-issue search.
+            return results
+        return self.visible_results(results)
+
+    def visible_results(self, results):
+        settings = self.settings
+        # A pass may outlive the access observed during the first search. Journal rows
+        # can also refer to assigned issues that are absent from the open queue.
+        keys_to_show = {row["issue"] for row in results if ISSUE_KEY.fullmatch(row["issue"])
+                        and row["issue"].startswith(settings.project + "-")}
+        if not keys_to_show:
+            return []
+        query = (f'project="{settings.project}" AND issuetype={settings.issue_type} AND key in ('
+                 + ",".join(sorted(keys_to_show)) + ")")
+        visible = self.reader._get("search", self.token, self.budget(), jql=query,
+                                   fields="key", maxResults=len(keys_to_show))
+        visible_keys = keys_to_show.intersection(row["key"] for row in visible["issues"])
+        return [row for row in results if row["issue"] in visible_keys]
 
 
 if __name__ == "__main__":
