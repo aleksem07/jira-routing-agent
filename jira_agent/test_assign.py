@@ -76,9 +76,10 @@ class AssignmentWire(Wire):
 
 
 @contextmanager
-def scenario(model, *, two_types=False, deadline=10, works_per_candidate=1):
-    completions = [("anna", day) for day in range(2, 2 + works_per_candidate)]
-    completions.extend(("ilya", day) for day in range(3, 3 + works_per_candidate))
+def scenario(model, *, two_types=False, deadline=10, works_per_candidate=1, completions=None):
+    if completions is None:
+        completions = [("anna", day) for day in range(2, 2 + works_per_candidate)]
+        completions.extend(("ilya", day) for day in range(3, 3 + works_per_candidate))
     data = snapshot(completions)
     data.update(through="2026-12-05T12:15:00Z", published_at="2026-12-05T12:30:00Z")
     if two_types:
@@ -139,6 +140,15 @@ class AssignmentTests(unittest.TestCase):
                 self.assertEqual(self.reply.call_count, 20)
                 self.assertEqual(stored.execute("SELECT last_key FROM cursors").fetchone(), ("DEMO-119",))
                 self.assertIsNone(stored.execute("SELECT 1 FROM manual_reviews WHERE issue='DEMO-120'").fetchone())
+            with closing(sqlite3.connect(path)) as stored:
+                restarted = AssignmentWorker(worker.pilot, self.model, OPERATOR, stored, mcp=wire)
+                wire.calls.clear()
+                with patch("jira_agent.llm_limit.time", return_value=1059.75):
+                    self.assertEqual(restarted.once(), [deferred])
+                self.assertEqual([(role, path) for _, path, role, _ in wire.calls],
+                                 [(READER, "/jira/rest/api/2/search")])
+                self.assertEqual(self.reply.call_count, 20)
+                self.assertEqual(stored.execute("SELECT last_key FROM cursors").fetchone(), ("DEMO-119",))
                 with patch("jira_agent.llm_limit.time", return_value=1060):
                     resumed, = restarted.once()
                 self.assertEqual((resumed["status"], resumed["issue"]), ("manual", "DEMO-120"))
@@ -280,6 +290,26 @@ class AssignmentTests(unittest.TestCase):
                 self.assertIsNone(wire.issues[KEY]["fields"]["assignee"])
                 self.assertIsNone(worker.db.execute("SELECT 1 FROM operations").fetchone())
 
+    def test_preflight_leaves_model_quota_for_assignments_that_fit(self):
+        completions = [(name, 3) for name in ("anna", "ilya", "vera", "pavel") for _ in range(2)]
+        with scenario(self.model, completions=completions) as (worker, wire):
+            wire.users.update({name: user(name, "engineers") for name, _ in completions})
+            for limit in (64, 74):
+                with self.subTest(limit=limit):
+                    worker.settings = replace(worker.settings, max_requests=limit)
+                    wire.calls.clear()
+                    self.assertEqual(worker.process(KEY), {"status": "manual", "reason": "jira_budget_exhausted"})
+                    self.assertEqual(len(wire.calls), 34)
+                    self.assertEqual(worker.db.execute("SELECT COUNT(*) FROM assignment_model_calls").fetchone(), (0,))
+                    self.reply.assert_not_called()
+                    self.assertEqual(wire.assignment_calls, [])
+            worker.settings = replace(worker.settings, max_requests=75)
+            wire.calls.clear()
+            self.assertEqual(worker.process(KEY)["status"], "assigned")
+            self.reply.assert_called_once()
+            self.assertEqual((len(wire.calls), wire.assignment_calls), (74, [(KEY, "anna")]))
+            self.assertEqual(wire.calls[-1][3]["fields"], ["assignee"])
+
     def test_stalled_model_cannot_write_after_the_shared_deadline(self):
         gate = Event()
         with scenario(self.model) as (worker, wire):
@@ -353,10 +383,16 @@ class AssignmentTests(unittest.TestCase):
                     (worker.scope, f"DEMO-{index}", "1", "anna", op)
                     for index, op in enumerate(ops, 1)
                 ))
+            statements = []
+            worker.db.set_trace_callback(statements.append)
             first = worker.once()
+            worker.db.set_trace_callback(None)
+            self.assertEqual(sum("INSERT OR REPLACE INTO receipt_cursors" in sql for sql in statements), 1)
+            self.assertEqual(statements.count("COMMIT"), 2)
             self.assertEqual([result["operation"] for result in first], ops[:-1])
             self.assertTrue(all(result["reason"] == "manual_review_required" for result in first))
-            self.assertEqual([result["operation"] for result in worker.once()], ops[-1:])
+            restarted = AssignmentWorker(worker.pilot, self.model, OPERATOR, worker.db, mcp=wire)
+            self.assertEqual([result["operation"] for result in restarted.once()], ops[-1:])
             self.assertEqual(worker.process(KEY)["operation"], ops[0])
             self.assertEqual(wire.assignment_calls, [])
             self.assertIsNone(worker.db.execute("SELECT 1 FROM mcp_assignments").fetchone())

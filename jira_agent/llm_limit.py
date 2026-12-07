@@ -31,7 +31,17 @@ class SyntheticRequestLimit:
         return max(0, self.sent_at[0] + MODEL_WINDOW_SECONDS - monotonic())
 
 
-def reserve_model_call(database, budget):
+def deferred_model_wait(database, scope, issue, actor):
+    row = database.execute("SELECT retry_at FROM assignment_deferrals WHERE scope=? AND issue=? AND actor=?",
+                           (scope, issue, actor)).fetchone()
+    if row:
+        remaining = row[0] - time()
+        if remaining > 0:
+            return ceil(remaining)
+    return None
+
+
+def reserve_model_call(database, budget, scope, issue, actor):
     """Reserve a shared slot, or return the seconds until one is available."""
     with database:
         # Serialize reservations across workers using this journal.
@@ -41,6 +51,10 @@ def reserve_model_call(database, budget):
         database.execute("DELETE FROM assignment_model_calls WHERE started_at <= ?", (now - MODEL_WINDOW_SECONDS,))
         count, oldest = database.execute("SELECT COUNT(*), MIN(started_at) FROM assignment_model_calls").fetchone()
         if count >= MAX_MODEL_CALLS:
-            return ceil(oldest + MODEL_WINDOW_SECONDS - now)
+            retry_at = oldest + MODEL_WINDOW_SECONDS
+            database.execute("DELETE FROM assignment_deferrals WHERE retry_at <= ?", (now,))
+            database.execute("INSERT OR REPLACE INTO assignment_deferrals VALUES(?,?,?,?)",
+                             (scope, issue, actor, retry_at))
+            return ceil(retry_at - now)
         database.execute("INSERT INTO assignment_model_calls VALUES (?)", (now,))
     return None

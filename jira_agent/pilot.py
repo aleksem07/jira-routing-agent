@@ -201,15 +201,16 @@ class Pilot:
         return viewer, group
 
     def decide(self, key, viewer_token, viewer, group, budget):
-        try:
-            operator_issue = self.reader.issue(key, viewer_token, budget)
-        except JiraAccessDenied:
-            return "404 Not Found", manual("issue_unavailable")
-        try:
-            result = self._recommend(operator_issue, viewer, viewer_token, group, budget)
-        except (JiraAccessDenied, JiraUnavailable):
-            result = manual("jira_unavailable")
-        return "200 OK", result
+        with self.reader.recommendation_connections():
+            try:
+                operator_issue = self.reader.issue(key, viewer_token, budget)
+            except JiraAccessDenied:
+                return "404 Not Found", manual("issue_unavailable")
+            try:
+                result = self._recommend(operator_issue, viewer, viewer_token, group, budget)
+            except (JiraAccessDenied, JiraUnavailable):
+                result = manual("jira_unavailable")
+            return "200 OK", result
 
     def _recommend(self, issue, viewer, viewer_token, group, budget):
         settings, snapshot = self.settings, self.snapshot

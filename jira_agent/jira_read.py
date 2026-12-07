@@ -5,11 +5,11 @@ from __future__ import annotations
 import http.client
 import json
 import re
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from queue import Empty, Queue
-from threading import Thread
+from threading import Thread, local
 from time import monotonic
 from urllib.parse import urlencode, urlsplit
 
@@ -151,6 +151,7 @@ class JiraReader:
         self.base_url = base_url.rstrip("/")
         self.configured_url = base_url  # Operations written by the scheduler use the configured spelling.
         self.completion_field = completion_field
+        self._worker = local()
 
     def _get(self, resource, token, budget, **parameters):
         path = self.path + "/rest/api/2/" + resource
@@ -160,6 +161,34 @@ class JiraReader:
 
     def connection(self, timeout):
         return http.client.HTTPSConnection(self.host, self.port, timeout=timeout)
+
+    @contextmanager
+    def recommendation_connections(self):
+        # A single recommendation runs synchronously on one pool worker.
+        connections = self._worker.connections = {}
+        try:
+            yield
+        finally:
+            del self._worker.connections
+            for connection in connections.values():
+                connection.close()
+
+    @contextmanager
+    def _connection_for(self, token, seconds):
+        connections = getattr(self._worker, "connections", None)
+        if connections is None:
+            with closing(self.connection(seconds)) as connection:
+                yield connection
+            return
+        connection = connections.get(token)
+        if connection is None:
+            connection = connections[token] = self.connection(seconds)
+        else:
+            # HTTPConnection may reconnect when Jira closed its end after a response.
+            connection.timeout = seconds
+            if connection.sock is not None:
+                connection.sock.settimeout(seconds)
+        yield connection
 
     def _request(self, path, token, budget):
         if not TOKEN.fullmatch(token):
@@ -173,7 +202,7 @@ class JiraReader:
 
     def _exchange(self, path, token, budget, seconds):
         try:
-            with closing(self.connection(seconds)) as connection:
+            with self._connection_for(token, seconds) as connection:
                 headers = {"Authorization": "Bearer " + token, "Accept": "application/json",
                            "Cache-Control": "no-cache, no-store"}
                 connection.request("GET", path, headers=headers)
