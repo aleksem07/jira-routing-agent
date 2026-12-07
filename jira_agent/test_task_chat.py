@@ -107,6 +107,8 @@ class ChatTests(unittest.TestCase):
                 self.assertNotIn(REVIEWER, str(headers))
                 self.assertNotIn("timeout", payload)
                 self.assertNotIn("max_reply_bytes", payload)
+                composition = "claims" in json.loads(payload["messages"][1]["content"])
+                self.assertEqual(payload["max_tokens"], 4096 if composition else 2048)
                 # With thinking enabled the observed gateway exhausted even 2048 tokens
                 # on reasoning and returned an empty content string for composition.
                 complete = payload.get("chat_template_kwargs") == {"enable_thinking": False}
@@ -119,6 +121,8 @@ class ChatTests(unittest.TestCase):
 
             connection.request.side_effect = on_request
             self.assertEqual(main(["--jira-chat", "--env-file", str(settings)]), 0)
+            self.assertEqual([call.args[0] for call in response.read.call_args_list],
+                             [64 * 1024 + 1, 256 * 1024 + 1] * 4)
         text = output.getvalue()
         self.assertIn("В выборке незавершённых задач: 30.", text)
         self.assertIn("Анна Смирнова (anna) — 3", text)
@@ -167,6 +171,36 @@ class ChatTests(unittest.TestCase):
         self.assertTrue(detail.startswith("[1] DEMO-004\n"))
         self.assertIn("Подтверждённая работа DEMO-101", detail)
         self.assertEqual(connection.request.call_count, 5)
+
+    def test_console_explains_context_overflow_without_retrying_either_phase(self):
+        question = "Почему DEMO-001? " + "я" * 8001
+        settings = {"LLM_BASE_URL": "http://127.0.0.1:8000/v1", "LLM_MODEL": "synthetic"}
+        for overflow_on in (1, 2):
+            with self.subTest(overflow_on=overflow_on), patch.dict(os.environ, settings, clear=True), \
+                    patch("jira_agent.llm.http.client.HTTPConnection") as gateway, \
+                    patch("builtins.input", side_effect=[question, "/exit"]), redirect_stdout(io.StringIO()) as output:
+                connection = gateway.return_value
+                response = connection.getresponse.return_value.__enter__.return_value
+
+                def request(method, path, body, headers):
+                    payload = json.loads(body)
+                    self.assertEqual(json.loads(payload["messages"][1]["content"])["question"], question)
+                    self.assertEqual(payload["chat_template_kwargs"], {"enable_thinking": False})
+                    if connection.request.call_count == overflow_on:
+                        response.status = 400
+                        response.read.return_value = b'{"error":{"code":"context_length_exceeded"}}'
+                    else:
+                        response.status = 200
+                        response.read.return_value = json.dumps({"choices": [{
+                            "finish_reason": "stop",
+                            "message": {"content": '{"view":"detail","ref":"DEMO-001"}'},
+                        }]}).encode()
+
+                connection.request.side_effect = request
+                self.assertEqual(main(["--jira-chat"]), 0)
+                self.assertEqual(connection.request.call_count, overflow_on)
+                self.assertIn("Превышено окно контекста модели", output.getvalue())
+                self.assertEqual("Подтверждённая работа DEMO-101" in output.getvalue(), overflow_on == 2)
 
     def test_offline_demo_does_not_prompt_or_configure_the_llm(self):
         output = io.StringIO()

@@ -28,6 +28,7 @@ REASONS = {
     "evidence_restricted": "основание недоступно",
     "llm_unavailable": "шлюз модели недоступен",
     "llm_invalid_response": "ответ модели не прошёл проверку",
+    "llm_output_truncated": "ответ модели оборвался по лимиту токенов",
     "jira_unavailable": "не удалось проверить данные Jira",
     "issue_changed": "заявка или основания изменились",
 }
