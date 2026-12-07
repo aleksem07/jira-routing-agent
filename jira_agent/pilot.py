@@ -23,7 +23,7 @@ from .model import MODEL_VERSION, SUPPORTED_LABELS, LocalModel
 from .router import manual, rank_votes
 
 
-POLICY_VERSION = "jira-pilot-v1"
+POLICY_VERSION = "jira-pilot-v2"
 MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024
 MAX_RECORDS = 2_000
 AUDIT = logging.getLogger("jira_agent.pilot.audit")
@@ -141,6 +141,7 @@ class Settings:
     deadline: int = 10
     max_requests: int = 64
     max_inflight: int = 4
+    max_auth_inflight: int = 4
 
     @classmethod
     def from_environment(cls, environment):
@@ -164,6 +165,7 @@ class Settings:
             ("snapshot_age", "SNAPSHOT_MAX_AGE", 86_400, 60, 604_800),
             ("deadline", "DEADLINE", 10, 1, 30), ("max_requests", "MAX_REQUESTS", 64, 1, 128),
             ("max_inflight", "MAX_INFLIGHT", 4, 1, 16),
+            ("max_auth_inflight", "MAX_AUTH_INFLIGHT", 4, 1, 16),
         ):
             value = int(environment.get("JIRA_PILOT_" + env_name, default))
             if not minimum <= value <= maximum:
@@ -191,15 +193,14 @@ class Pilot:
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.model = LocalModel()
 
-    def decide(self, key, viewer_token, mode, budget):
-        settings = self.settings
-        group = settings.reviewer_group if mode == "shadow" else settings.operator_group
-        try:
-            viewer = self.reader.identity(viewer_token, budget, group=group)
-        except JiraAccessDenied:
-            return "401 Unauthorized", manual("viewer_unauthorized")
-        if viewer == settings.reader_key:
-            return "401 Unauthorized", manual("viewer_unauthorized")
+    def authorize_viewer(self, token, mode, budget):
+        group = self.settings.reviewer_group if mode == "shadow" else self.settings.operator_group
+        viewer = self.reader.identity(token, budget, group=group)
+        if viewer == self.settings.reader_key:
+            raise JiraAccessDenied
+        return viewer, group
+
+    def decide(self, key, viewer_token, viewer, group, budget):
         try:
             operator_issue = self.reader.issue(key, viewer_token, budget)
         except JiraAccessDenied:
@@ -279,15 +280,49 @@ class Pilot:
         return hashlib.sha256(issue.completion.encode()).hexdigest()
 
 
-class Application:
-    def __init__(self, pilot):
-        self.pilot = pilot
-        limit = pilot.settings.max_inflight
+class _PoolUnavailable(Exception):
+    pass
+
+
+class _RequestPool:
+    def __init__(self, limit, name, busy_reason):
+        self.busy_reason = busy_reason
         self.slots = BoundedSemaphore(limit)
-        self.workers = ThreadPoolExecutor(max_workers=limit, thread_name_prefix="jira-read")
+        self.workers = ThreadPoolExecutor(max_workers=limit, thread_name_prefix=name)
+
+    def run(self, budget, call, *args):
+        budget.check()
+        if not self.slots.acquire(blocking=False):
+            raise _PoolUnavailable(self.busy_reason)
+
+        def work():
+            try:
+                return call(*args, budget)
+            finally:
+                # The slot belongs to the worker, even after the caller times out.
+                self.slots.release()
+
+        try:
+            future = self.workers.submit(work)
+        except RuntimeError:
+            self.slots.release()
+            raise _PoolUnavailable("pilot_disabled") from None
+        return future.result(timeout=budget.check())
 
     def close(self):
         self.workers.shutdown(wait=False)
+
+
+class Application:
+    def __init__(self, pilot):
+        self.pilot = pilot
+        settings = pilot.settings
+        self.authorization = _RequestPool(settings.max_auth_inflight, "jira-auth", "pilot_auth_busy")
+        self.recommendations = _RequestPool(settings.max_inflight, "jira-read", "pilot_busy")
+
+    def close(self):
+        self.authorization.close()
+        self.recommendations.close()
 
     def __call__(self, environ, start_response):
         started = monotonic()
@@ -328,18 +363,16 @@ class Application:
         scheme, _, token = environ.get("HTTP_AUTHORIZATION", "").partition(" ")
         if scheme.lower() != "bearer" or not TOKEN.fullmatch(token):
             return "401 Unauthorized", manual("viewer_unauthorized")
-        if not self.slots.acquire(blocking=False):
-            return "503 Service Unavailable", manual("pilot_busy")
         budget = Budget(deadline, settings.max_requests)
         try:
-            future = self.workers.submit(self.pilot.decide, key, token, mode, budget)
-        except RuntimeError:
-            self.slots.release()
-            return "503 Service Unavailable", manual("pilot_disabled")
-        # A timed-out socket worker still holds its slot until it exits.
-        future.add_done_callback(lambda _: self.slots.release())
-        try:
-            return future.result(timeout=budget.check())
+            viewer, group = self.authorization.run(budget, self.pilot.authorize_viewer, token, mode)
+            if settings.mode() != mode:
+                return "503 Service Unavailable", manual("pilot_disabled")
+            return self.recommendations.run(budget, self.pilot.decide, key, token, viewer, group)
+        except JiraAccessDenied:
+            return "401 Unauthorized", manual("viewer_unauthorized")
+        except _PoolUnavailable as error:
+            return "503 Service Unavailable", manual(str(error))
         except (TimeoutError, DeadlineExceeded):
             return "503 Service Unavailable", manual("jira_budget_exhausted")
         except JiraUnavailable:

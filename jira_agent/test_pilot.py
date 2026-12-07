@@ -3,6 +3,7 @@ import io
 import json
 import unittest
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
 from copy import deepcopy
 from pathlib import Path
@@ -378,16 +379,63 @@ class PilotTests(unittest.TestCase):
         self.assertEqual((status, result["reason"]), ("503 Service Unavailable", "pilot_disabled"))
         self.assertNotIn("candidate", result)
 
-    def test_timeout_keeps_a_blocked_worker_in_the_concurrency_budget(self):
-        self.env.update(JIRA_PILOT_DEADLINE="1", JIRA_PILOT_MAX_INFLIGHT="1")
+    def test_unverified_viewer_does_not_hold_a_recommendation_slot(self):
+        self.env.update(JIRA_PILOT_MAX_AUTH_INFLIGHT="2", JIRA_PILOT_MAX_INFLIGHT="1")
+        entered, release = Event(), Event()
+        unverified = "unknown-test-token"
+
+        def wait_for_jira(token, route):
+            if (token, route) == (unverified, "myself"):
+                entered.set()
+                release.wait(5)
+
+        self.wire.alter = wait_for_jira
+        app = self.app()
+        with ThreadPoolExecutor(max_workers=1) as clients:
+            pending = clients.submit(self.request, app, token=unverified)
+            try:
+                self.assertTrue(entered.wait(2))
+                status, result = self.request(app)
+                self.assertEqual((status, result["status"]), ("200 OK", "recommended"))
+                self.assertFalse(pending.done())
+            finally:
+                release.set()
+            status, result = pending.result(timeout=2)
+
+        self.assertEqual((status, result["reason"]), ("401 Unauthorized", "viewer_unauthorized"))
+        self.assertEqual([path for _, path, token, _ in self.wire.calls if token == unverified],
+                         ["/jira/rest/api/2/myself"])
+
+    def test_timeout_keeps_the_authorization_slot_until_the_worker_exits(self):
+        self.env.update(JIRA_PILOT_DEADLINE="1", JIRA_PILOT_MAX_AUTH_INFLIGHT="1")
         release = Event()
         self.addCleanup(release.set)
         self.wire.alter = lambda *_: release.wait(5)
+        app = self.app()
+        status, result = self.request(app)
+        self.assertEqual((status, result["reason"]), ("503 Service Unavailable", "jira_budget_exhausted"))
+        status, result = self.request(app)
+        self.assertEqual((status, result["reason"]), ("503 Service Unavailable", "pilot_auth_busy"))
+        self.assertEqual(len(self.wire.calls), 1)
+        release.set()
+
+    def test_timeout_keeps_the_recommendation_slot_until_the_worker_exits(self):
+        self.env.update(JIRA_PILOT_DEADLINE="1", JIRA_PILOT_MAX_INFLIGHT="1")
+        release = Event()
+        self.addCleanup(release.set)
+
+        def wait_for_jira(token, route):
+            if (token, route) == (OPERATOR, "issue/" + KEY):
+                release.wait(5)
+
+        self.wire.alter = wait_for_jira
         app = self.app()
         started = monotonic()
         status, result = self.request(app)
         self.assertLess(monotonic() - started, 3)
         self.assertEqual((status, result["reason"]), ("503 Service Unavailable", "jira_budget_exhausted"))
-        _, result = self.request(app)
-        self.assertEqual(result["reason"], "pilot_busy")
+        status, result = self.request(app)
+        self.assertEqual((status, result["reason"]), ("503 Service Unavailable", "pilot_busy"))
+        status, result = self.request(app, token=REVIEWER)
+        self.assertEqual((status, result["reason"]), ("401 Unauthorized", "viewer_unauthorized"))
         release.set()
