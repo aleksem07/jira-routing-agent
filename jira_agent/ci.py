@@ -17,7 +17,7 @@ CONTRACT_FILES = ("__init__.py", "gateway.py", "model.py", "router.py", "test_ro
 CHILD_ENV = {"PATH", "SYSTEMROOT", "TEMP", "TMP", "TMPDIR", "LANG", "LC_ALL"}
 
 # Review new runtime network access explicitly. Existing network imports are
-# limited to the adapters and the local WSGI entry point.
+# limited to the adapters and the HTTP entry points.
 NETWORK_OR_PROCESS_MODULES = {
     "aiohttp", "ctypes", "ftplib", "grpc", "http.client", "http.server", "httpx",
     "multiprocessing", "requests", "smtplib", "socket", "ssl", "subprocess",
@@ -27,6 +27,8 @@ NETWORK_EXCEPTIONS = {
     "atlassian_mcp.py": {"httpx.AsyncClient", "httpx.Timeout", "ssl"},
     "llm.py": {"http.client"},
     "jira_read.py": {"http.client"},
+    "local_web.py": {"wsgiref.simple_server.WSGIRequestHandler", "wsgiref.simple_server.WSGIServer",
+                     "wsgiref.simple_server.make_server"},
     "pilot.py": {"wsgiref.simple_server.WSGIRequestHandler", "wsgiref.simple_server.make_server"},
 }
 UNSAFE_CALLS = {

@@ -27,6 +27,18 @@
 python3 -B -m jira_agent.ci
 ```
 
+### Вкладка Exec в Docker Desktop
+
+Откройте `jira-routing-web` и перейдите на вкладку **Exec**. Приложение получает файл с синтетическими настройками только на чтение.
+
+```sh
+# Разовый вопрос к LLM
+python -B -m jira_agent --env-file /run/secrets/llm.conf --ask 'Ответь одним словом OK'
+
+# Отчёт по 30 синтетическим заявкам
+python -B -m jira_agent --env-file /run/secrets/llm.conf --json
+```
+
 ## TODO
 
 - Подключить Confluence, чтобы находить материалы в базе знаний и передавать исполнителю инструкции по заявке.

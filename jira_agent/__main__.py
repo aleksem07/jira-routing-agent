@@ -6,9 +6,9 @@ import sys
 from contextlib import closing
 from unicodedata import category
 
-from .demo import demonstrations, distribute_synthetic, evaluate_synthetic, load_data
+from .demo import complete_dialogue, demonstrations, distribute_synthetic, evaluate_synthetic, load_data
 from .gateway import MockJira
-from .llm import CHAT_OUTPUT_TOKENS, CHAT_REPLY_BYTES, CONTEXT_LENGTH_MESSAGE, ContextLengthExceeded, LLMError
+from .llm import CHAT_OUTPUT_TOKENS, CONTEXT_LENGTH_MESSAGE, ContextLengthExceeded, LLMError
 from .model import LocalModel, MODEL_VERSION
 from .probes import run_probes
 from .router import Router, manual
@@ -51,7 +51,7 @@ def _configured_client(client_type, env_file, parser):
 
 def _print_reply(client, messages, max_tokens):
     try:
-        reply = client.complete(messages, max_tokens=max_tokens, max_reply_bytes=CHAT_REPLY_BYTES)
+        reply = complete_dialogue(client, messages, max_tokens)
     except ContextLengthExceeded:
         print(CONTEXT_LENGTH_MESSAGE, file=sys.stderr)
         return None

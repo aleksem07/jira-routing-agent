@@ -6,6 +6,7 @@ import os
 import re
 import shlex
 from contextlib import closing
+from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
 from .llm_limit import SyntheticRequestLimit
@@ -106,6 +107,21 @@ def _read_env_file(path):
     return settings
 
 
+@dataclass(frozen=True)
+class LLMSettings:
+    base_url: str = field(repr=False)
+    model: str
+    api_key: str = field(default="", repr=False)
+
+    @classmethod
+    def load(cls, env_file=None):
+        settings = os.environ if env_file is None else _read_env_file(env_file)
+        return cls(settings.get("LLM_BASE_URL", ""), settings.get("LLM_MODEL", ""), settings.get("LLM_API_KEY", ""))
+
+    def client(self, client_type):
+        return client_type(self.base_url, self.model, self.api_key)
+
+
 class LLMClient:
     def __init__(self, base_url, model, api_key=""):
         endpoint = urlsplit(base_url)
@@ -128,10 +144,7 @@ class LLMClient:
 
     @classmethod
     def from_environment(cls, env_file=None):
-        settings = os.environ if env_file is None else _read_env_file(env_file)
-        return cls(settings.get("LLM_BASE_URL", ""),
-                   settings.get("LLM_MODEL", ""),
-                   settings.get("LLM_API_KEY", ""))
+        return LLMSettings.load(env_file).client(cls)
 
     def complete(self, messages, *, max_tokens, **options):
         """Return the text of one completed response."""

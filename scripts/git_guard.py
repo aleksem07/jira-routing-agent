@@ -9,6 +9,7 @@ from pathlib import Path
 
 PUBLIC_FILES = {
     b".gitignore", b"AGENTS.md", b"README.md", b"INTEGRATION.md", b"env.example",
+    b".dockerignore", b"Dockerfile", b"scripts/docker_stand.py",
     b".agents/skills/LICENSE",
     b".agents/skills/jira-performance-review/SKILL.md",
     b".agents/skills/jira-prompts-review/SKILL.md",
