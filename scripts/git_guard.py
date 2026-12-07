@@ -8,11 +8,6 @@ import sys
 from pathlib import Path
 
 PUBLIC_FILES = {
-    b"jira-extension/src/main/java/routing/AssignmentGate.java",
-    b"jira-extension/src/main/java/routing/AssignmentServlet.java",
-    b"jira-extension/src/main/resources/atlassian-plugin.xml",
-    b"jira-extension/src/test/java/routing/AssignmentGateTest.java",
-    b"jira-extension/pom.xml",
     b".gitignore", b"AGENTS.md", b"README.md", b"INTEGRATION.md", b"env.example",
     b".agents/skills/LICENSE",
     b".agents/skills/jira-performance-review/SKILL.md",
@@ -29,8 +24,15 @@ PUBLIC_FILES = {
     b"jira_agent/data/dataset.json", b"jira_agent/data/expected.json", b"jira_agent/data/holdout.json",
     b"jira_agent/data/auto-holdout.json",
 }
-# Outgoing checks still read trees that predate the integration guide.
-HISTORICAL_FILES = {b"EVIDENCE.md"}
+# Outgoing checks also verify files tracked by earlier releases.
+HISTORICAL_FILES = {
+    b"EVIDENCE.md",
+    b"jira-extension/src/main/java/routing/AssignmentGate.java",
+    b"jira-extension/src/main/java/routing/AssignmentServlet.java",
+    b"jira-extension/src/main/resources/atlassian-plugin.xml",
+    b"jira-extension/src/test/java/routing/AssignmentGateTest.java",
+    b"jira-extension/pom.xml",
+}
 SOURCE_PATH = re.compile(rb"jira_agent/[A-Za-z0-9_]+\.py")
 OBJECT_ID = re.compile(rb"(?:[a-f0-9]{40}|[a-f0-9]{64})")
 

@@ -14,11 +14,12 @@ from urllib.parse import parse_qs, urlsplit
 from .__main__ import main
 from .chat_data import ChatData
 from .demo_chat import DemoChatData
-from .jira_read import JiraAccessDenied, JiraReader
+from .hermes import review_mcp_operation
+from .jira_read import JiraAccessDenied, JiraReader, JiraUnavailable
 from .journal import prepare_journal
 from .llm import CompletionTruncated, LLMError
 from .task_chat import Clarify, TaskChat
-from .test_assign import decision, scenario
+from .test_assign import DUTY, decision, scenario
 from .test_pilot import FIELD, KEY, ORIGIN, REVIEWER, Wire, issue, snapshot
 
 
@@ -206,6 +207,22 @@ class ChatTests(unittest.TestCase):
                 chat.reply(question)
         self.assertEqual(self.wire.calls, [])
 
+    def test_unknown_task_and_write_request_have_distinct_messages(self):
+        data = Mock(wraps=DemoChatData())
+        model = scripted_model([("detail", 1), ("read_only", None)])
+        chat = TaskChat(data, model)
+        chat.keys = ["DEMO-001"]
+
+        with self.assertRaisesRegex(Clarify, r"^Задачи DEMO-999 нет в текущей очереди\.$"):
+            chat.reply("Кто исполнитель demo-999?")
+        self.assertEqual(chat.reply("Можешь назначить DEMO-002 на Анну Смирнову?"),
+                         "Чат работает только на чтение. Здесь можно посмотреть исполнителя и основания назначения.")
+        data.valid_key.assert_called_once_with("DEMO-999")
+        data.detail.assert_not_called()
+        data.search.assert_not_called()
+        self.assertEqual(chat.keys, ["DEMO-001"])
+        self.assertEqual(model.complete.call_count, 2)
+
     def test_composition_failure_preserves_local_report_and_followup(self):
         data = DemoChatData()
         question = "Почему DEMO-001?"
@@ -285,20 +302,24 @@ class ChatTests(unittest.TestCase):
             self.assertIn("Смена дежурного", answer)
             self.assertNotIn("журналом агента", answer)
 
-    def test_lost_receipt_is_reported_without_reconciling_or_resending(self):
+    def test_unknown_assignment_is_reported_until_manual_review(self):
         model = Mock()
         model.choose.return_value = json.loads(decision())
         with scenario(model) as (worker, wire):
-            wire.after_commit_error = True
+            wire.result_error = JiraUnavailable()
             result, = worker.once()
             self.assertEqual(result["status"], "unknown")
             chat = TaskChat(ChatData(self.reader, REVIEWER, "DEMO", "", worker.db),
-                            scripted_model([("waiting", None), ("waiting", None)]))
+                            scripted_model([("waiting", None)] * 3))
             self.assertIn("итог записи пока неизвестен", chat.reply("Что ожидает?"))
             self.assertEqual(worker.db.execute("SELECT state FROM operations").fetchone(), ("pending",))
             worker.once()
+            self.assertIn("итог записи пока неизвестен", chat.reply("А сейчас?"))
+            worker.settings.mode_file.write_text("off")
+            review_mcp_operation(worker.settings, worker.reader, worker.db, DUTY, "duty",
+                                 result["operation"], "assigned", "AUDIT-1")
             self.assertNotIn("итог записи пока неизвестен", chat.reply("А сейчас?"))
-            self.assertEqual(wire.writes, [(KEY, "anna")])
+            self.assertEqual(wire.assignment_calls, [(KEY, "anna")])
 
     def test_old_journal_read_only_and_additive_upgrade(self):
         with TemporaryDirectory() as tmp:

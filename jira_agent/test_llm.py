@@ -2,14 +2,19 @@ import io
 import json
 import os
 import unittest
+from collections import Counter
 from contextlib import redirect_stderr, redirect_stdout
+from itertools import count
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from .__main__ import main
-from .demo import load_data
-from .llm import CompletionTruncated, JiraChatModel, LLMClassifier
+from .demo import distribute_synthetic, load_data
+from .llm import CompletionTruncated, JiraChatModel, LLMClassifier, SyntheticAssignmentModel
+
+
+MANUAL_RECOMMENDATION = "Уточните недостающие данные."
 
 
 def completion(payload, **choice_fields):
@@ -42,8 +47,18 @@ class LLMTests(unittest.TestCase):
         self.assertEqual((report["attempts"], report["effects"]), (0, []))
         return report
 
+    def reply_to_distribution(self, method, path, body, headers):
+        payload = json.loads(json.loads(body)["messages"][1]["content"])
+        reply = ({"recommendation": MANUAL_RECOMMENDATION} if "local_reason" in payload else {"decision": "manual"})
+        self.response.read.return_value = completion(reply)
+
     def test_default_command_routes_the_synthetic_queue_through_the_model(self):
         payloads = []
+        clock = 0
+
+        def wait(seconds):
+            nonlocal clock
+            clock += seconds
 
         def request(method, path, body, headers):
             self.assertEqual((method, path), ("POST", "/v1/chat/completions"))
@@ -54,22 +69,33 @@ class LLMTests(unittest.TestCase):
             self.assertEqual([message["role"] for message in messages], ["system", "user"])
             payload = json.loads(messages[1]["content"])
             payloads.append(payload)
-            choice = {"decision": "manual"}
             if len(payloads) == 1:
                 self.assertEqual(payload["label"], ["revoke", "vpn"])
                 self.assertEqual(set(payload["candidates"]), {"C1", "C2"})
                 choice = {"decision": "assign", "candidate": "C2",
                           "sources": [payload["candidates"]["C2"][0]["id"]]}
-            self.response.read.return_value = completion(choice)
+                self.response.read.return_value = completion(choice)
+            else:
+                self.reply_to_distribution(method, path, body, headers)
 
         self.connection.request.side_effect = request
         output = io.StringIO()
         with patch.dict("os.environ", self.settings, clear=True), redirect_stdout(output), \
+                patch("jira_agent.llm.monotonic", side_effect=lambda: clock), \
+                patch("jira_agent.demo.sleep", side_effect=wait) as sleep_mock, \
                 patch("jira_agent.jira_read.JiraReader._request", side_effect=AssertionError("Jira called")) as jira:
             self.assertEqual(main([]), 0)
         jira.assert_not_called()
-        self.assertEqual(len(payloads), 20)
-        for payload in payloads:
+        sleep_mock.assert_called_once_with(60)
+        self.assertEqual(len(payloads), 30)
+        reviews = [payload for payload in payloads if "local_reason" in payload]
+        self.assertEqual(Counter(payload["local_reason"] for payload in reviews), {
+            "unclear_request": 6, "history_incomplete": 1, "no_eligible_employee": 1, "no_confirmed_experience": 2,
+        })
+        self.assertEqual(payloads[1]["local_reason"], "history_incomplete")
+        for payload in reviews:
+            self.assertEqual(set(payload), {"description", "local_reason"})
+        for payload in (payload for payload in payloads if "local_reason" not in payload):
             self.assertEqual(set(payload), {"label", "candidates"})
             self.assertNotIn("DEMO", json.dumps(payload))
             for candidate, works in payload["candidates"].items():
@@ -81,10 +107,30 @@ class LLMTests(unittest.TestCase):
         self.assertEqual(sum(line.startswith("DEMO-") for line in report.splitlines()), 30)
         self.assertIn("DEMO-001 → Илья Петров. Основания — DEMO-104 / DEMO-104-W1.", report)
         self.assertIn("DEMO-002 → ручной разбор (неполная история).", report)
+        self.assertEqual(report.count("Рекомендация LLM: " + MANUAL_RECOMMENDATION), 10)
         self.assertIn("Обработано 30. Назначено 1. На ручной разбор 29. Ошибок 0.", report)
 
+    def test_manual_review_models_cannot_assign_a_locally_blocked_issue(self):
+        for reply, expected_error in [
+            (completion({"recommendation": MANUAL_RECOMMENDATION}), None),
+            (completion({"decision": "assign", "candidate": "C1", "sources": ["S1"]}), "llm_invalid_response"),
+            (completion({"recommendation": "Действие\nещё действие"}), "llm_invalid_response"),
+            (completion({}, finish_reason="length"), "llm_invalid_response"),
+        ]:
+            with self.subTest(expected_error=expected_error):
+                data = load_data()
+                data["issues"] = [issue for issue in data["issues"] if issue["key"] == "DEMO-002"]
+                self.response.read.return_value = reply
+                report = distribute_synthetic(data, SyntheticAssignmentModel(self.settings["LLM_BASE_URL"], "test"))
+                case, = report["cases"]
+                self.assertEqual((case["status"], case["reason"]), ("manual", "history_incomplete"))
+                self.assertEqual((case["assignee"], case["attempts"], case["effects"]), (None, 0, []))
+                self.assertEqual(case.get("review_error"), expected_error)
+                self.assertEqual(case.get("recommendation"), MANUAL_RECOMMENDATION if expected_error is None else None)
+                self.assertEqual(report["errors"], int(expected_error is not None))
+
     def test_distribution_uses_explicit_settings_then_environment_then_local_dotenv(self):
-        self.response.read.return_value = completion({"decision": "manual"})
+        self.connection.request.side_effect = self.reply_to_distribution
         with TemporaryDirectory() as directory:
             root = Path(directory)
             (root / ".env").write_text("LLM_BASE_URL=https://default.example.test/v1\nLLM_MODEL=dotenv\n",
@@ -98,7 +144,8 @@ class LLMTests(unittest.TestCase):
                          ([], self.settings, "test-local-model", "example.test"),
                          (["--env-file", "explicit.conf"], self.settings, "explicit", "explicit.example.test")]
                 for args, environment, model, host in cases:
-                    with self.subTest(model=model), patch.dict("os.environ", environment, clear=True):
+                    with self.subTest(model=model), patch.dict("os.environ", environment, clear=True), \
+                            patch("jira_agent.llm.monotonic", side_effect=count(step=60)):
                         output = io.StringIO()
                         with redirect_stdout(output):
                             self.assertEqual(main(["--json", *args]), 0)
@@ -130,9 +177,9 @@ class LLMTests(unittest.TestCase):
             started.append(clock)
             if len(started) == 1:
                 raise TimeoutError("synthetic gateway timeout")
+            self.reply_to_distribution(*args)
 
         self.connection.request.side_effect = request
-        self.response.read.return_value = completion({"decision": "manual"})
         with patch.dict("os.environ", self.settings, clear=True), \
                 patch("jira_agent.llm.MAX_ASSIGNMENT_MODEL_CALLS", 19), \
                 patch("jira_agent.llm.monotonic", side_effect=lambda: clock), \
@@ -140,7 +187,7 @@ class LLMTests(unittest.TestCase):
                 redirect_stdout(io.StringIO()) as output:
             self.assertEqual(main(["--json"]), 1)
         sleep_mock.assert_called_once_with(60)
-        self.assertEqual(started, [0] * 19 + [60])
+        self.assertEqual(started, [0] * 19 + [60] * 11)
         report = json.loads(output.getvalue())
         self.assertEqual((report["total"], report["errors"]), (30, 1))
         cases = {case["key"]: case for case in report["cases"]}
@@ -161,21 +208,48 @@ class LLMTests(unittest.TestCase):
             payload = json.loads(body)
             requests.append((clock, payload))
             self.response.status = 400 if len(requests) == 1 else 200
+            self.reply_to_distribution(method, path, body, headers)
 
         self.connection.request.side_effect = request
-        self.response.read.return_value = completion({"decision": "manual"})
         with patch.dict("os.environ", self.settings, clear=True), \
                 patch("jira_agent.llm.monotonic", side_effect=lambda: clock), \
                 patch("jira_agent.demo.sleep", side_effect=wait) as sleep_mock, \
                 redirect_stdout(io.StringIO()) as output:
             self.assertEqual(main(["--json"]), 0)
         sleep_mock.assert_called_once_with(60)
-        self.assertEqual([start for start, _ in requests], [0] * 20 + [60])
+        self.assertEqual([start for start, _ in requests], [0] * 20 + [60] * 11)
         self.assertEqual(requests[0][1]["chat_template_kwargs"], {"enable_thinking": False})
         self.assertEqual(requests[0][1]["messages"], requests[1][1]["messages"])
         self.assertTrue(all("chat_template_kwargs" not in body for _, body in requests[1:]))
         report = json.loads(output.getvalue())
         self.assertEqual((report["total"], report["manual"], report["errors"]), (30, 30, 0))
+
+    def test_distribution_quota_uses_the_http_send_after_preparation(self):
+        clock = 0
+        started = []
+
+        def wait(seconds):
+            nonlocal clock
+            clock += seconds
+
+        def connect(*args, **kwargs):
+            if not started:
+                wait(2)
+            return self.connection
+
+        def request(*args):
+            started.append(clock)
+            if len(started) == 1:
+                wait(1)
+            self.reply_to_distribution(*args)
+
+        self.connect.side_effect = connect
+        self.connection.request.side_effect = request
+        with patch.dict("os.environ", self.settings, clear=True), \
+                patch("jira_agent.llm.monotonic", side_effect=lambda: clock), \
+                patch("jira_agent.demo.sleep", side_effect=wait), redirect_stdout(io.StringIO()):
+            self.assertEqual(main(["--json"]), 0)
+        self.assertEqual(started, [2] + [3] * 19 + [63] * 10)
 
     def test_offline_demo_preserves_the_original_checks_without_gateway_settings(self):
         with patch.dict("os.environ", {}, clear=True), redirect_stdout(io.StringIO()) as output:
