@@ -10,7 +10,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
 from time import monotonic
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
 from .jira_read import WRITE_PERMISSIONS, timestamp
@@ -109,6 +109,8 @@ class Wire:
         connection = self
 
         class FakeConnection:
+            sock = None
+
             def request(self, method, path, *, headers):
                 self.status, payload = connection.respond(method, path, headers)
                 self.raw = json.dumps(payload).encode()
@@ -356,11 +358,13 @@ class PilotTests(unittest.TestCase):
                 self.wire = Wire(data)
                 self.wire.users = {worker: user(worker, "engineers") for worker in set(workers)}
                 self.connect.side_effect = self.wire.connection
+                self.connect.reset_mock()
 
                 http, result = self.request(self.app())
 
                 self.assertEqual((http, result["status"]), (expected_http, expected_decision))
                 self.assertEqual(len(self.wire.calls), 64)
+                self.assertEqual(self.connect.call_count, 3)
                 self.assertIsNone(self.wire.issues[KEY]["fields"]["assignee"])
                 if expected_decision == "recommended":
                     self.assertEqual(result["candidate"], "anna")
@@ -368,6 +372,33 @@ class PilotTests(unittest.TestCase):
                 else:
                     self.assertEqual(result["reason"], "jira_budget_exhausted")
                     self.assertTrue({"candidate", "counts", "sources", "links"}.isdisjoint(result))
+
+    def test_connections_are_isolated_by_identity_and_closed_by_each_worker(self):
+        transports = []
+
+        def connect(host, port, timeout):
+            connection = Mock(wraps=self.wire.connection(host, port, timeout))
+            connection.sock = Mock()
+            transports.append(connection)
+            return connection
+
+        self.connect.side_effect = connect
+        self.env["JIRA_PILOT_DEADLINE"] = "2"
+        app = self.app()
+        for expected in ("confirmed_experience", "evidence_restricted"):
+            transports.clear()
+            _, result = self.request(app)
+            self.assertEqual(result["reason"], expected)
+            self.assertEqual(len(transports), 3)
+            for connection, token in zip(transports, (OPERATOR, OPERATOR, READER)):
+                self.assertEqual({call.kwargs["headers"]["Authorization"] for call in connection.request.call_args_list},
+                                 {"Bearer " + token})
+                connection.close.assert_called_once_with()
+                timeouts = [call.args[0] for call in connection.sock.settimeout.call_args_list]
+                self.assertEqual(len(timeouts), connection.request.call_count - 1)
+                self.assertEqual(timeouts, sorted(timeouts, reverse=True))
+                self.assertTrue(all(0 < seconds <= 2 for seconds in timeouts))
+            self.wire.denied.add((OPERATOR, "issue/DEMO-13"))
 
     def test_switch_blocks_output_from_a_request_already_in_progress(self):
         def disable(token, route):

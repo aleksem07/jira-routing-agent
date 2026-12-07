@@ -26,3 +26,6 @@ def prepare_journal(database):
         scope TEXT NOT NULL, op TEXT NOT NULL, actor TEXT NOT NULL,
         PRIMARY KEY(scope, op))""")
     database.execute("CREATE TABLE IF NOT EXISTS assignment_model_calls (started_at REAL NOT NULL)")
+    database.execute("""CREATE TABLE IF NOT EXISTS assignment_deferrals (
+        scope TEXT NOT NULL, issue TEXT NOT NULL, actor TEXT NOT NULL, retry_at REAL NOT NULL,
+        PRIMARY KEY(scope, issue, actor))""")

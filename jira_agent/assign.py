@@ -7,12 +7,14 @@ from uuid import uuid4
 from .jira_read import Budget, DeadlineExceeded, DeadlineRunner, ISSUE_KEY, JiraError
 from .journal import issue_version as jira_version, prepare_journal
 from .llm import BIDI_CONTROLS_OR_TAGS, CompletionTruncated, LLMError
-from .llm_limit import reserve_model_call
+from .llm_limit import deferred_model_wait, reserve_model_call
 from .router import manual
 
 
 MAX_PENDING_PER_PASS = 25
 MAX_QUEUE_PAGE_SIZE = 20
+# Three eligibility reads, assignment permission, target, MCP write and readback.
+FINAL_ASSIGNMENT_REQUESTS = 7
 
 
 def assignment_label(text, classify):
@@ -132,6 +134,10 @@ class AssignmentWorker:
                                   "WHERE scope=? AND issue=? AND state='pending'", (self.scope, key)).fetchone()
         if pending:
             return {"status": "unknown", "operation": pending[0], "reason": "manual_review_required"}
+        retry_after = deferred_model_wait(self.db, self.scope, key, self.mcp.actor)
+        if retry_after is not None:
+            return {"status": "deferred", "reason": "llm_rate_limit", "retry_after_seconds": retry_after}
+        initial_remaining = budget.remaining
         try:
             issue, reason = self.inputs(key, budget)
         except DeadlineExceeded:
@@ -166,7 +172,10 @@ class AssignmentWorker:
             label, candidates, workers, references = before
             if self.settings.mode() != "auto":
                 return manual("pilot_disabled")
-            retry_after = reserve_model_call(self.db, budget)
+            # The same inputs and evidence must be verified again after the model returns.
+            repeat_reads = initial_remaining - budget.remaining
+            budget.require(repeat_reads + FINAL_ASSIGNMENT_REQUESTS)
+            retry_after = reserve_model_call(self.db, budget, self.scope, key, self.mcp.actor)
             if retry_after is not None:
                 return {"status": "deferred", "reason": "llm_rate_limit", "retry_after_seconds": retry_after}
             choice = self.selection.choose(label, candidates, budget)
@@ -247,11 +256,13 @@ class AssignmentWorker:
             return [{"status": "off"}]
         results = []
         checked = set()
-        for rowid, key, op in self.pending_batch():
+        pending = self.pending_batch()
+        for _, key, op in pending:
             results.append({"issue": key, "status": "unknown", "operation": op, "reason": "manual_review_required"})
             checked.add(key)
+        if pending:
             with self.db:
-                self.db.execute("INSERT OR REPLACE INTO receipt_cursors VALUES(?,?)", (self.scope, rowid))
+                self.db.execute("INSERT OR REPLACE INTO receipt_cursors VALUES(?,?)", (self.scope, pending[-1][0]))
         cursor = self.db.execute("SELECT last_key FROM cursors WHERE scope=?", (self.scope,)).fetchone()
         last = cursor[0] if cursor else ""
         settings = self.settings
