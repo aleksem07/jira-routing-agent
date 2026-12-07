@@ -10,13 +10,17 @@ from time import sleep
 
 from .assign import model_candidates
 from .gateway import MockJira
-from .llm import LLMError
+from .llm import CHAT_OUTPUT_TOKENS, CHAT_REPLY_BYTES, LLMError
 from .model import LocalModel
 from .router import Dispatcher, Router, manual, prepare_assignment, rank_votes
 
 
 DATA = Path(__file__).with_name("data")
 LOCAL_REVIEW_REASONS = {"unclear_request", "history_incomplete", "no_eligible_employee", "no_confirmed_experience"}
+
+
+def complete_dialogue(model, messages, max_tokens=CHAT_OUTPUT_TOKENS):
+    return model.complete(messages, max_tokens=max_tokens, max_reply_bytes=CHAT_REPLY_BYTES)
 
 
 def load_data():

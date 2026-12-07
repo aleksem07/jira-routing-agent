@@ -1,6 +1,8 @@
 # Разрешённые пути для публикации. Остальные файлы остаются локальными.
 *
 !/.gitignore
+!/.dockerignore
+!/Dockerfile
 !/AGENTS.md
 !/README.md
 !/INTEGRATION.md
@@ -30,6 +32,7 @@
 !/.github/workflows/version.yml
 !/scripts/
 !/scripts/git_guard.py
+!/scripts/docker_stand.py
 !/scripts/version.py
 !/hermes_plugin/
 !/hermes_plugin/__init__.py
