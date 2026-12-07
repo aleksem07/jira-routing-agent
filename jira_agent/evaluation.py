@@ -86,7 +86,7 @@ def _route(case, classify, selection=None):
             votes[record.worker].append((ref, ref, record.at))
         return label, sources, rank_votes(votes)
     aliases = {f"S{index}": item for index, item in enumerate(history, 1)}
-    candidates, workers = model_candidates([(alias, record) for alias, (_, record) in aliases.items()])
+    candidates, workers = model_candidates([(alias, record.worker, record.at) for alias, (_, record) in aliases.items()])
     try:
         choice = selection.choose(label, candidates, Budget(monotonic() + 10, 0))
     except DeadlineExceeded:

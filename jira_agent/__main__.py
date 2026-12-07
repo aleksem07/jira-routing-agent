@@ -1,11 +1,12 @@
 """Command-line tools for Jira routing and local verification."""
 import argparse
 import json
+import os
 import sys
 from contextlib import closing
 from unicodedata import category
 
-from .demo import demonstrations, evaluate_synthetic, load_data
+from .demo import demonstrations, distribute_synthetic, evaluate_synthetic, load_data
 from .gateway import MockJira
 from .model import LocalModel, MODEL_VERSION
 from .probes import run_probes
@@ -21,6 +22,9 @@ REASONS = {
     "no_eligible_employee": "нет допустимого сотрудника",
     "no_confirmed_experience": "нет подтверждённого опыта",
     "tie": "равны и счёт, и время завершения",
+    "llm_manual": "LLM передала заявку на ручной разбор",
+    "llm_unavailable": "шлюз LLM недоступен",
+    "llm_invalid_response": "неверный ответ LLM",
 }
 PROBES = {
     "hidden_card": "закрытая карточка",
@@ -82,23 +86,40 @@ def _chat(client):
         return 0
 
 
+def _print_distribution(report, people):
+    names = {person["id"]: person["name"] for person in people}
+    for case in report["cases"]:
+        key, status = case["key"], case["status"]
+        if status == "assigned":
+            evidence = ", ".join(f"{card} / {work}" for card, work in case.get("evidence", ()))
+            print(f"{key} → {names[case['assignee']]}. Основания — {evidence or 'недоступны'}.")
+        else:
+            reason = REASONS.get(case["reason"], case["reason"])
+            outcome = "ручной разбор" if status == "manual" else "назначение не подтверждено"
+            print(f"{key} → {outcome} ({reason}).")
+    print(f"\nОбработано {report['total']}. Назначено {report['assigned']}. "
+          f"На ручной разбор {report['manual']}. Ошибок {report['errors']}.")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Демонстрация Jira-агента на синтетических данных")
     parser.add_argument("--json", action="store_true", help="полный протокол в JSON")
-    parser.add_argument("--preview", metavar="КЛЮЧ",
-                        help="предложение по одной синтетической заявке в режиме чтения")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--preview", metavar="КЛЮЧ", help="предложение по одной синтетической заявке в режиме чтения")
+    mode.add_argument("--offline-demo", action="store_true", help="локальная симуляция и защитные пробы без шлюза")
     parser.add_argument("--llm", action="store_true", help="проверить классификацию в режиме --preview через LLM")
-    text_mode = parser.add_mutually_exclusive_group()
-    text_mode.add_argument("--ask", metavar="ТЕКСТ", help="запрос к LLM. Передайте «-» для чтения из stdin")
-    text_mode.add_argument("--chat", action="store_true", help="интерактивный диалог с LLM в терминале")
-    text_mode.add_argument("--jira-chat", action="store_true", help="диалог с LLM о тестовых задачах Jira")
-    parser.add_argument("--env-file", metavar="ПУТЬ", help="файл настроек для --ask, --chat, --jira-chat или --llm")
+    mode.add_argument("--ask", metavar="ТЕКСТ", help="запрос к LLM. Передайте «-» для чтения из stdin")
+    mode.add_argument("--chat", action="store_true", help="интерактивный диалог с LLM в терминале")
+    mode.add_argument("--jira-chat", action="store_true", help="диалог с LLM о тестовых задачах Jira")
+    parser.add_argument("--env-file", metavar="ПУТЬ", help="файл настроек для режима с LLM")
     args = parser.parse_args(argv)
-    if args.env_file is not None and args.preview and not args.llm and not args.jira_chat and not args.chat and args.ask is None:
-        parser.error("--env-file используется вместе с --ask, --chat, --jira-chat или --llm")
+    if args.llm and not args.preview:
+        parser.error("--llm используется вместе с --preview")
+    if args.env_file is not None and (args.offline_demo or (args.preview and not args.llm)):
+        parser.error("--env-file используется в режиме с LLM")
     if args.chat or args.jira_chat or args.ask is not None:
-        if args.preview or args.llm or args.json:
-            parser.error("--ask, --chat и --jira-chat используются отдельно от --preview, --llm и --json")
+        if args.json:
+            parser.error("--ask, --chat и --jira-chat используются отдельно от --json")
 
         from .llm import LLMClient
 
@@ -115,8 +136,6 @@ def main(argv=None):
         client = _configured_client(LLMClient, args.env_file, parser)
         reply = _print_reply(client, [{"role": "user", "content": prompt}])
         return 0 if reply is not None else 1
-    if args.llm and not args.preview:
-        parser.error("--llm используется вместе с --preview")
     data = load_data()
     if args.preview:
         with closing(MockJira(":memory:", data)) as jira:
@@ -141,6 +160,19 @@ def main(argv=None):
                           effects=jira.effects(args.preview))
             print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
+    if not args.offline_demo:
+        from .llm import SETTING_NAMES, SyntheticAssignmentModel
+
+        env_file = args.env_file
+        if env_file is None and SETTING_NAMES.isdisjoint(os.environ):
+            env_file = ".env"
+        client = _configured_client(SyntheticAssignmentModel, env_file, parser)
+        report = distribute_synthetic(data, client)
+        if args.json:
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        else:
+            _print_distribution(report, data["people"])
+        return 1 if report["errors"] else 0
     demo = demonstrations(data)
     evaluation = evaluate_synthetic(data)
     checks = run_probes(data)

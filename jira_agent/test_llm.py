@@ -1,5 +1,6 @@
 import io
 import json
+import os
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -40,6 +41,149 @@ class LLMTests(unittest.TestCase):
         report = json.loads(output.getvalue())
         self.assertEqual((report["attempts"], report["effects"]), (0, []))
         return report
+
+    def test_default_command_routes_the_synthetic_queue_through_the_model(self):
+        payloads = []
+
+        def request(method, path, body, headers):
+            self.assertEqual((method, path), ("POST", "/v1/chat/completions"))
+            envelope = json.loads(body)
+            self.assertNotIn("tools", envelope)
+            self.assertEqual(envelope["chat_template_kwargs"], {"enable_thinking": False})
+            messages = envelope["messages"]
+            self.assertEqual([message["role"] for message in messages], ["system", "user"])
+            payload = json.loads(messages[1]["content"])
+            payloads.append(payload)
+            choice = {"decision": "manual"}
+            if len(payloads) == 1:
+                self.assertEqual(payload["label"], ["revoke", "vpn"])
+                self.assertEqual(set(payload["candidates"]), {"C1", "C2"})
+                choice = {"decision": "assign", "candidate": "C2",
+                          "sources": [payload["candidates"]["C2"][0]["id"]]}
+            self.response.read.return_value = completion(choice)
+
+        self.connection.request.side_effect = request
+        output = io.StringIO()
+        with patch.dict("os.environ", self.settings, clear=True), redirect_stdout(output), \
+                patch("jira_agent.jira_read.JiraReader._request", side_effect=AssertionError("Jira called")) as jira:
+            self.assertEqual(main([]), 0)
+        jira.assert_not_called()
+        self.assertEqual(len(payloads), 20)
+        for payload in payloads:
+            self.assertEqual(set(payload), {"label", "candidates"})
+            self.assertNotIn("DEMO", json.dumps(payload))
+            for candidate, works in payload["candidates"].items():
+                self.assertRegex(candidate, r"^C[1-9]\d*$")
+                for work in works:
+                    self.assertEqual(set(work), {"id", "completed_at"})
+                    self.assertRegex(work["id"], r"^S[1-9]\d*$")
+        report = output.getvalue()
+        self.assertEqual(sum(line.startswith("DEMO-") for line in report.splitlines()), 30)
+        self.assertIn("DEMO-001 → Илья Петров. Основания — DEMO-104 / DEMO-104-W1.", report)
+        self.assertIn("DEMO-002 → ручной разбор (неполная история).", report)
+        self.assertIn("Обработано 30. Назначено 1. На ручной разбор 29. Ошибок 0.", report)
+
+    def test_distribution_uses_explicit_settings_then_environment_then_local_dotenv(self):
+        self.response.read.return_value = completion({"decision": "manual"})
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / ".env").write_text("LLM_BASE_URL=https://default.example.test/v1\nLLM_MODEL=dotenv\n",
+                                       encoding="utf-8")
+            (root / "explicit.conf").write_text("LLM_BASE_URL=https://explicit.example.test/v1\nLLM_MODEL=explicit\n",
+                                               encoding="utf-8")
+            previous = Path.cwd()
+            os.chdir(root)
+            try:
+                cases = [([], {}, "dotenv", "default.example.test"),
+                         ([], self.settings, "test-local-model", "example.test"),
+                         (["--env-file", "explicit.conf"], self.settings, "explicit", "explicit.example.test")]
+                for args, environment, model, host in cases:
+                    with self.subTest(model=model), patch.dict("os.environ", environment, clear=True):
+                        output = io.StringIO()
+                        with redirect_stdout(output):
+                            self.assertEqual(main(["--json", *args]), 0)
+                        self.assertEqual(json.loads(output.getvalue())["model"], model)
+                        self.assertEqual(self.connect.call_args.args[0], host)
+                with patch.dict("os.environ", {"LLM_MODEL": "incomplete"}, clear=True), \
+                        redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as failure:
+                    main([])
+                self.assertEqual(failure.exception.code, 2)
+                self.assertIn("Проверьте LLM_BASE_URL и LLM_MODEL", errors.getvalue())
+                (root / ".env").unlink()
+                with patch.dict("os.environ", {}, clear=True), redirect_stderr(io.StringIO()) as errors, \
+                        self.assertRaises(SystemExit) as failure:
+                    main([])
+                self.assertEqual(failure.exception.code, 2)
+                self.assertIn("Укажите LLM_BASE_URL и LLM_MODEL", errors.getvalue())
+            finally:
+                os.chdir(previous)
+
+    def test_distribution_waits_for_the_rolling_quota_and_continues_after_gateway_error(self):
+        clock = 0
+        started = []
+
+        def wait(seconds):
+            nonlocal clock
+            clock += seconds
+
+        def request(*args):
+            started.append(clock)
+            if len(started) == 1:
+                raise TimeoutError("synthetic gateway timeout")
+
+        self.connection.request.side_effect = request
+        self.response.read.return_value = completion({"decision": "manual"})
+        with patch.dict("os.environ", self.settings, clear=True), \
+                patch("jira_agent.llm.MAX_ASSIGNMENT_MODEL_CALLS", 19), \
+                patch("jira_agent.llm.monotonic", side_effect=lambda: clock), \
+                patch("jira_agent.demo.sleep", side_effect=wait) as sleep_mock, \
+                redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(main(["--json"]), 1)
+        sleep_mock.assert_called_once_with(60)
+        self.assertEqual(started, [0] * 19 + [60])
+        report = json.loads(output.getvalue())
+        self.assertEqual((report["total"], report["errors"]), (30, 1))
+        cases = {case["key"]: case for case in report["cases"]}
+        self.assertEqual(cases["DEMO-001"]["reason"], "llm_unavailable")
+        for key in ("DEMO-001", "DEMO-002"):
+            self.assertEqual((cases[key]["assignee"], cases[key]["attempts"], cases[key]["effects"]), (None, 0, []))
+        self.assertTrue(all(call.kwargs["timeout"] == 60 for call in self.connect.call_args_list))
+
+    def test_distribution_counts_the_gateway_compatibility_retry_in_the_quota(self):
+        clock = 0
+        requests = []
+
+        def wait(seconds):
+            nonlocal clock
+            clock += seconds
+
+        def request(method, path, body, headers):
+            payload = json.loads(body)
+            requests.append((clock, payload))
+            self.response.status = 400 if len(requests) == 1 else 200
+
+        self.connection.request.side_effect = request
+        self.response.read.return_value = completion({"decision": "manual"})
+        with patch.dict("os.environ", self.settings, clear=True), \
+                patch("jira_agent.llm.monotonic", side_effect=lambda: clock), \
+                patch("jira_agent.demo.sleep", side_effect=wait) as sleep_mock, \
+                redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(main(["--json"]), 0)
+        sleep_mock.assert_called_once_with(60)
+        self.assertEqual([start for start, _ in requests], [0] * 20 + [60])
+        self.assertEqual(requests[0][1]["chat_template_kwargs"], {"enable_thinking": False})
+        self.assertEqual(requests[0][1]["messages"], requests[1][1]["messages"])
+        self.assertTrue(all("chat_template_kwargs" not in body for _, body in requests[1:]))
+        report = json.loads(output.getvalue())
+        self.assertEqual((report["total"], report["manual"], report["errors"]), (30, 30, 0))
+
+    def test_offline_demo_preserves_the_original_checks_without_gateway_settings(self):
+        with patch.dict("os.environ", {}, clear=True), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(main(["--offline-demo", "--json"]), 0)
+        report = json.loads(output.getvalue())
+        self.assertTrue(report["passed"])
+        self.assertEqual((report["mode"], report["evaluation"]["matched"], len(report["probes"])), ("synthetic", 30, 8))
+        self.connect.assert_not_called()
 
     def test_jira_chat_retries_without_unsupported_template_option_once(self):
         for status in (400, 422):

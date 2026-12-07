@@ -1,13 +1,18 @@
-"""Reproduce the two demonstrations and evaluate the separate synthetic cohort."""
+"""Route synthetic issues and reproduce the offline demonstrations."""
 import json
 from collections import Counter
 from contextlib import closing
+from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import sleep
 
+from .assign import model_candidates
 from .gateway import MockJira
+from .llm import LLMError
 from .model import LocalModel
-from .router import Dispatcher, Router
+from .router import Dispatcher, Router, manual, prepare_assignment
 
 
 DATA = Path(__file__).with_name("data")
@@ -20,6 +25,45 @@ def load_data():
 def observe(jira, key):
     return {"assignee": jira.issue(key)["assignee"], "attempts": jira.attempts(key),
             "effects": jira.effects(key)}
+
+
+def _select_candidate(model, label, votes):
+    work = ((worker, vote) for worker, records in votes.items() for vote in records)
+    references = {f"S{index}": (worker, vote) for index, (worker, vote) in enumerate(work, 1)}
+    candidates, workers = model_candidates([
+        (ref, worker, datetime.fromtimestamp(closed, timezone.utc))
+        for ref, (worker, (_, _, closed)) in references.items()
+    ])
+    while True:
+        try:
+            choice = model.choose(label, candidates, timeout=model.max_timeout)
+            break
+        except LLMError as error:
+            if error.reason != "llm_rate_limited":
+                return manual(error.reason)
+            sleep(model.seconds_until_slot())
+    if choice is None:
+        return manual("llm_manual")
+    worker = workers[choice["candidate"]]
+    selected = [references[ref][1] for ref in choice["sources"]]
+    return prepare_assignment({worker: selected}, worker)
+
+
+def distribute_synthetic(data, model):
+    select = partial(_select_candidate, model)
+    cases = []
+    with closing(MockJira(":memory:", data)) as jira:
+        agent = Dispatcher(Router(jira, LocalModel(), select=select), jira, jira)
+        for issue in data["issues"]:
+            key = issue["key"]
+            decision = agent.handle(key)
+            cases.append(dict(key=key, **decision, **observe(jira, key)))
+    counts = Counter(case["status"] for case in cases)
+    errors = sum(case["status"] not in {"assigned", "manual"} or
+                 (case["reason"].startswith("llm_") and case["reason"] != "llm_manual")
+                 for case in cases)
+    return {"mode": "synthetic_llm", "model": model.model, "total": len(cases),
+            "assigned": counts["assigned"], "manual": counts["manual"], "errors": errors, "cases": cases}
 
 
 def demonstrations(data):

@@ -167,14 +167,13 @@ class ChatTests(unittest.TestCase):
         self.assertIn("Подтверждённая работа DEMO-101", detail)
         self.assertEqual(connection.request.call_count, 5)
 
-    def test_report_without_chat_does_not_prompt_or_call_the_llm(self):
-        for args in ([], ["--env-file", "missing-settings"]):
-            output = io.StringIO()
-            with patch.dict(os.environ, {}, clear=True), redirect_stdout(output), \
-                    patch("builtins.input", side_effect=AssertionError("Interactive prompt")), \
-                    patch("jira_agent.llm.LLMClient.from_environment", side_effect=AssertionError("LLM")):
-                self.assertEqual(main(args), 0)
-            self.assertIn("Демонстрация прошла.", output.getvalue())
+    def test_offline_demo_does_not_prompt_or_configure_the_llm(self):
+        output = io.StringIO()
+        with patch.dict(os.environ, {}, clear=True), redirect_stdout(output), \
+                patch("builtins.input", side_effect=AssertionError("Interactive prompt")), \
+                patch("jira_agent.llm.LLMClient.from_environment", side_effect=AssertionError("LLM")):
+            self.assertEqual(main(["--offline-demo"]), 0)
+        self.assertIn("Демонстрация прошла.", output.getvalue())
 
     def test_reader_paging_followups_and_closed_issue(self):
         chat = TaskChat(self.data, scripted_model([("summary", None), ("person", None),
