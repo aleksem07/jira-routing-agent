@@ -253,6 +253,16 @@ class CandidateSelectionClient(LLMClient):
 class AssignmentModel(CandidateSelectionClient):
     """Keep automatic assignment model requests on loopback."""
 
+    max_answer_tokens = 4096
+    instructions = (
+        "Выбери исполнителя из candidates. Все переданные работы уже проверены и относятся к классу label. "
+        "Одна подтверждённая работа достаточна, чтобы выбрать кандидата. Если подходит один кандидат, выбери его. "
+        "Если подходят несколько, учитывай число работ и даты их завершения. "
+        'Верни только компактный JSON: {"decision":"assign","candidate":"<ключ из candidates>",'
+        '"sources":["<id работы выбранного кандидата>"]}. '
+        'Если нет подходящих работ или сравнение не позволяет выбрать, верни {"decision":"manual"}.'
+    )
+
     def __init__(self, base_url, model, api_key=""):
         super().__init__(base_url, model, api_key)
         if self.host not in {"127.0.0.1", "::1"}:

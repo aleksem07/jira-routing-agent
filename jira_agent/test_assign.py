@@ -152,7 +152,12 @@ class AssignmentTests(unittest.TestCase):
                 result, = worker.once()
                 self.assertEqual((result["status"], wire.writes), ("assigned", [(KEY, who)]))
                 self.assertEqual(wire.issues[KEY]["fields"]["assignee"]["key"], who)
-                payload = json.loads(self.reply.call_args.args[0][1]["content"])
+                system, request = self.reply.call_args.args[0]
+                self.assertEqual((system["role"], request["role"]), ("system", "user"))
+                self.assertIn("Все переданные работы уже проверены", system["content"])
+                self.assertIn("Одна подтверждённая работа достаточна", system["content"])
+                self.assertEqual(self.reply.call_args.kwargs["max_tokens"], 4096)
+                payload = json.loads(request["content"])
                 self.assertEqual(set(payload), {"label", "candidates"})
                 self.assertNotIn(who, json.dumps(payload))
                 self.assertEqual(set(payload["candidates"]), {"C1", "C2"})
