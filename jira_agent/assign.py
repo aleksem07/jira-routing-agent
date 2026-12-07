@@ -18,14 +18,12 @@ from .jira_read import (
     Budget, DeadlineExceeded, DeadlineRunner, ISSUE_KEY, JiraAccessDenied, JiraError, JiraReader, timestamp,
 )
 from .journal import issue_version as jira_version, prepare_journal
-from .llm import AssignmentModel, BIDI_CONTROLS_OR_TAGS, LLMError
+from .llm import AssignmentModel, BIDI_CONTROLS_OR_TAGS, LLMError, MAX_ASSIGNMENT_MODEL_CALLS, MODEL_WINDOW_SECONDS
 from .pilot import Pilot, Settings, Snapshot
 from .router import manual
 
 
 MAX_RECEIPTS_PER_PASS = 25
-MAX_ASSIGNMENT_MODEL_CALLS = 20
-MODEL_WINDOW_SECONDS = 60
 REVIEW_OUTCOMES = ("assigned", "not_applied", "human_override")
 
 
@@ -34,11 +32,11 @@ def assignment_label(text, classify):
 
 
 def model_candidates(works):
-    workers = sorted({work.worker for _, work in works})
+    workers = sorted({worker for _, worker, _ in works})
     aliases = {worker: f"C{i}" for i, worker in enumerate(workers, 1)}
     candidates = {alias: [] for alias in aliases.values()}
-    for ref, work in works:
-        candidates[aliases[work.worker]].append({"id": ref, "completed_at": work.at.isoformat()})
+    for ref, worker, completed_at in works:
+        candidates[aliases[worker]].append({"id": ref, "completed_at": completed_at.isoformat()})
     return candidates, {alias: worker for worker, alias in aliases.items()}
 
 
@@ -181,7 +179,9 @@ class AssignmentWorker:
             evidence[f"S{index}"] = (source, digest)
         if not evidence:
             return None, "no_confirmed_experience"
-        candidates, workers = model_candidates([(ref, source.completion) for ref, (source, _) in evidence.items()])
+        candidates, workers = model_candidates([
+            (ref, source.completion.worker, source.completion.at) for ref, (source, _) in evidence.items()
+        ])
         return (label, candidates, workers, evidence), None
 
     def reconcile(self, key, candidate, op, budget, receipt=None):

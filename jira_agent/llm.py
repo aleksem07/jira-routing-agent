@@ -5,7 +5,9 @@ import json
 import os
 import re
 import shlex
+from collections import deque
 from contextlib import closing
+from time import monotonic
 from urllib.parse import urlsplit
 
 from .model import SUPPORTED_LABELS
@@ -25,6 +27,8 @@ SYSTEM = (
       "Выбери manual при неоднозначности или нескольких работах."
 )
 MAX_REPLY = 16_384
+MAX_ASSIGNMENT_MODEL_CALLS = 20
+MODEL_WINDOW_SECONDS = 60
 SETTING_NAMES = {"LLM_BASE_URL", "LLM_MODEL", "LLM_API_KEY"}
 SETTING_LINE = re.compile(r"(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*[=:]\s*(.*)")
 
@@ -76,7 +80,8 @@ def _read_env_file(path):
                     raise EnvFileError(message)
                 settings[name] = parts[0] if parts else ""
     except (OSError, UnicodeError) as error:
-        raise EnvFileError("Не удалось прочитать файл настроек --env-file") from error
+        raise EnvFileError("Не удалось прочитать настройки LLM. Укажите LLM_BASE_URL и LLM_MODEL "
+                           "в окружении или в доступном файле настроек") from error
     return settings
 
 
@@ -150,7 +155,7 @@ class LLMClient:
         return content, tokens
 
 
-class JiraChatModel(LLMClient):
+class DirectJSONModel(LLMClient):
     """Request direct JSON on gateways that support the thinking template switch."""
 
     use_template_option = True
@@ -163,9 +168,12 @@ class JiraChatModel(LLMClient):
             except LLMError as error:
                 if error.status not in (400, 422):
                     raise
-        content = super().complete(messages, max_tokens=max_tokens, **options)
-        self.use_template_option = False
-        return content
+            self.use_template_option = False
+        return super().complete(messages, max_tokens=max_tokens, **options)
+
+
+class JiraChatModel(DirectJSONModel):
+    """Use direct JSON for the console dialogue about issues."""
 
 
 class LLMClassifier(LLMClient):
@@ -201,26 +209,24 @@ class LLMClassifier(LLMClient):
         return (None if LABELS.get(label) == expected else "llm_disagreement"), tokens
 
 
-class AssignmentModel(LLMClient):
+class CandidateSelectionClient(LLMClient):
     """Select a worker using only the verified examples supplied for this request."""
 
-    def __init__(self, base_url, model, api_key=""):
-        super().__init__(base_url, model, api_key)
-        if self.host not in {"127.0.0.1", "::1"}:
-            raise ValueError("Automatic assignment requires a loopback model endpoint")
+    max_answer_tokens = 384
+    max_timeout = 30
+    instructions = (
+        "Ты распределяешь заявки по предыдущим завершённым работам соответствующего класса. "
+        "Выбирай среди переданных кандидатов по подтверждённому опыту. При недостаточных основаниях "
+        'верни {"decision":"manual"}. Иначе верни JSON с полями decision="assign", '
+        "candidate (идентификатор кандидата), sources (непустой список идентификаторов "
+        "его подходящих работ)."
+    )
 
     def choose(self, label, candidates, *, timeout=30):
-        instructions = (
-            "Ты распределяешь заявки по предыдущим завершённым работам соответствующего класса. "
-            "Выбирай среди переданных кандидатов по подтверждённому опыту. При недостаточных основаниях "
-            'верни {"decision":"manual"}. Иначе верни JSON с полями decision="assign", '
-            "candidate (идентификатор кандидата), sources (непустой список идентификаторов "
-            "его подходящих работ)."
-        )
         payload = {"label": list(label), "candidates": candidates}
-        content = self.complete([{"role": "system", "content": instructions},
+        content = self.complete([{"role": "system", "content": self.instructions},
                                  {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
-                                max_tokens=384, timeout=min(30, timeout), temperature=0,
+                                max_tokens=self.max_answer_tokens, timeout=min(self.max_timeout, timeout), temperature=0,
                                 response_format={"type": "json_object"})
         try:
             reply = json.loads(content, object_pairs_hook=_unique_fields)
@@ -239,3 +245,45 @@ class AssignmentModel(LLMClient):
         except (ValueError, RecursionError):
             raise LLMError("llm_invalid_response") from None
         return reply
+
+
+class AssignmentModel(CandidateSelectionClient):
+    def __init__(self, base_url, model, api_key=""):
+        super().__init__(base_url, model, api_key)
+        if self.host not in {"127.0.0.1", "::1"}:
+            raise ValueError("Automatic assignment requires a loopback model endpoint")
+
+
+class SyntheticAssignmentModel(CandidateSelectionClient, DirectJSONModel):
+    """Keep the rolling request quota for one synthetic run."""
+
+    max_answer_tokens = 4096
+    max_timeout = 60
+    instructions = (
+        "Выбери исполнителя синтетической заявки из candidates. Все переданные работы уже проверены "
+        "и относятся к классу label. Одной подтверждённой работы достаточно. Если кандидат один, выбери его. "
+        "Если кандидатов несколько, сначала сравни число работ: выигрывает кандидат с наибольшим числом. "
+        "При равном числе работ выбери кандидата с самой поздней датой completed_at среди лидеров. "
+        "Если и самая поздняя дата совпала у лидеров или кандидатов нет, верни только JSON "
+        '{"decision":"manual"}. Для назначения верни только JSON '
+        '{"decision":"assign","candidate":"<ключ из candidates>","sources":["<id работы>"]}. '
+        "В sources перечисли ID работ только выбранного кандидата."
+    )
+
+    def __init__(self, base_url, model, api_key=""):
+        super().__init__(base_url, model, api_key)
+        self._calls = deque()
+
+    def seconds_until_slot(self):
+        if len(self._calls) < MAX_ASSIGNMENT_MODEL_CALLS:
+            return 0
+        return max(0, self._calls[0] + MODEL_WINDOW_SECONDS - monotonic())
+
+    def _complete(self, messages, *, max_tokens, **options):
+        now = monotonic()
+        while self._calls and self._calls[0] <= now - MODEL_WINDOW_SECONDS:
+            self._calls.popleft()
+        if len(self._calls) >= MAX_ASSIGNMENT_MODEL_CALLS:
+            raise LLMError("llm_rate_limited")
+        self._calls.append(now)
+        return super()._complete(messages, max_tokens=max_tokens, **options)

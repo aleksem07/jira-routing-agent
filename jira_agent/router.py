@@ -48,10 +48,13 @@ def rank_votes(votes):
     winners = [who for who, rank in ranks.items() if rank == best]
     if len(winners) != 1:
         return manual("tie")
-    winner = winners[0]
+    return prepare_assignment(votes, winners[0])
+
+
+def prepare_assignment(votes, winner):
     return {
         "status": "prepared", "reason": "confirmed_experience", "candidate": winner,
-        "counts": {who: rank[0] for who, rank in ranks.items()},
+        "counts": {who: len(items) for who, items in votes.items()},
         "evidence": [[card, ref] for card, ref, _ in votes[winner]],
         "sources": [[card, ref, who] for who, items in votes.items() for card, ref, _ in items],
     }
@@ -80,7 +83,7 @@ def completed_work(card: dict, cutoff: int):
 
 class Router:
     def __init__(self, source: JiraReader, model: Model, *, project: str = "DEMO",
-                 page_size: int = 8, max_pages: int = 64):
+                 page_size: int = 8, max_pages: int = 64, select=None):
         if min(page_size, max_pages) < 1:
             raise ValueError("Positive pagination limits required")
         self.source = source
@@ -88,6 +91,7 @@ class Router:
         self.project = project
         self.page_size = page_size
         self.max_pages = max_pages
+        self.select = select
 
     def _revision(self):
         try:
@@ -151,7 +155,7 @@ class Router:
         except HistoryIncomplete:
             return manual("history_incomplete")
 
-        result = rank_votes(votes)
+        result = self.select(label, votes) if votes and self.select is not None else rank_votes(votes)
         if result["status"] == "prepared":
             result.update(version=issue["version"], label=list(label), history_revision=revision)
         return result

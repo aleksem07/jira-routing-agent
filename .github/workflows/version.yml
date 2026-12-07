@@ -18,7 +18,7 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 -E -s -B -m jira_agent.ci
-      - run: python3 -E -s -B -m jira_agent
+      - run: python3 -E -s -B -m jira_agent --offline-demo
       - name: Test and build the Jira extension
         run: JAVA_HOME="${JAVA_HOME_17_X64:?}" mvn --batch-mode -f jira-extension/pom.xml verify
 
