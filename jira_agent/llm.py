@@ -5,11 +5,10 @@ import json
 import os
 import re
 import shlex
-from collections import deque
 from contextlib import closing
-from time import monotonic
 from urllib.parse import urlsplit
 
+from .llm_limit import SyntheticRequestLimit
 from .model import SUPPORTED_LABELS
 
 
@@ -27,8 +26,9 @@ SYSTEM = (
       "Выбери manual при неоднозначности или нескольких работах."
 )
 MAX_REPLY = 16_384
-MAX_ASSIGNMENT_MODEL_CALLS = 20
-MODEL_WINDOW_SECONDS = 60
+CHAT_OUTPUT_TOKENS = 4_096
+CHAT_REPLY_BYTES = 256 * 1024
+CONTEXT_LENGTH_MESSAGE = "Превышено окно контекста модели. Сократите запрос или начните новый диалог."
 SETTING_NAMES = {"LLM_BASE_URL", "LLM_MODEL", "LLM_API_KEY"}
 SETTING_LINE = re.compile(r"(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*[=:]\s*(.*)")
 
@@ -51,6 +51,27 @@ class LLMError(Exception):
 class CompletionTruncated(LLMError):
     def __init__(self):
         super().__init__("llm_invalid_response")
+
+
+class ContextLengthExceeded(LLMError):
+    def __init__(self, status):
+        super().__init__("llm_context_length_exceeded", status)
+
+
+def _is_context_length_error(response):
+    if response.status not in (400, 422):
+        return False
+    raw = response.read(MAX_REPLY + 1)
+    if len(raw) > MAX_REPLY:
+        return False
+    try:
+        envelope = json.loads(raw, object_pairs_hook=_unique_fields)
+    except (ValueError, RecursionError):
+        return False
+    error = envelope.get("error") if isinstance(envelope, dict) else None
+    return isinstance(error, dict) and (
+        error.get("code") == "context_length_exceeded" or error.get("type") == "context_length_exceeded"
+    )
 
 
 class EnvFileError(ValueError):
@@ -133,6 +154,8 @@ class LLMClient:
                 self._send_request(connection, body)
                 with connection.getresponse() as response:
                     if response.status != 200:
+                        if _is_context_length_error(response):
+                            raise ContextLengthExceeded(response.status)
                         raise LLMError("llm_unavailable", response.status)
                     raw = response.read(max_reply_bytes + 1)
         except (OSError, ValueError, http.client.HTTPException) as error:
@@ -169,7 +192,7 @@ class DirectJSONModel(LLMClient):
                 return super().complete(messages, max_tokens=max_tokens,
                                         chat_template_kwargs={"enable_thinking": False}, **options)
             except LLMError as error:
-                if error.status not in (400, 422):
+                if isinstance(error, ContextLengthExceeded) or error.status not in (400, 422):
                     raise
             self.use_template_option = False
         return super().complete(messages, max_tokens=max_tokens, **options)
@@ -287,7 +310,7 @@ class SyntheticAssignmentModel(CandidateSelectionClient, DirectJSONModel):
 
     def __init__(self, base_url, model, api_key=""):
         super().__init__(base_url, model, api_key)
-        self._calls = deque()
+        self._request_limit = SyntheticRequestLimit()
 
     def recommend_manual_review(self, description, reason):
         payload = {"local_reason": reason}
@@ -318,18 +341,12 @@ class SyntheticAssignmentModel(CandidateSelectionClient, DirectJSONModel):
         return recommendation.strip()
 
     def seconds_until_slot(self):
-        if len(self._calls) < MAX_ASSIGNMENT_MODEL_CALLS:
-            return 0
-        return max(0, self._calls[0] + MODEL_WINDOW_SECONDS - monotonic())
+        return self._request_limit.seconds_until_slot()
 
     def _send_request(self, connection, body):
-        now = monotonic()
-        while self._calls and self._calls[0] <= now - MODEL_WINDOW_SECONDS:
-            self._calls.popleft()
-        if len(self._calls) >= MAX_ASSIGNMENT_MODEL_CALLS:
+        if not self._request_limit.can_send():
             raise LLMError("llm_rate_limited")
         try:
             super()._send_request(connection, body)
         finally:
-            # A request keeps its slot for 60 seconds after the transport finishes sending it.
-            self._calls.append(monotonic())
+            self._request_limit.record_send()

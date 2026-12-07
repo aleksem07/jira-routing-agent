@@ -8,14 +8,13 @@ from unicodedata import category
 
 from .demo import demonstrations, distribute_synthetic, evaluate_synthetic, load_data
 from .gateway import MockJira
+from .llm import CHAT_OUTPUT_TOKENS, CHAT_REPLY_BYTES, CONTEXT_LENGTH_MESSAGE, ContextLengthExceeded, LLMError
 from .model import LocalModel, MODEL_VERSION
 from .probes import run_probes
 from .router import Router, manual
 
 
-MAX_PROMPT = 8_000
-MAX_CHAT_TURNS = 12
-MAX_CHAT_CHARS = 24_000
+MAX_TERMINAL_OUTPUT_TOKENS = 10_000
 REASONS = {
     "history_incomplete": "неполная история",
     "unclear_request": "неясны действие или система",
@@ -49,11 +48,12 @@ def _configured_client(client_type, env_file, parser):
         parser.error("Проверьте LLM_BASE_URL и LLM_MODEL")
 
 
-def _print_reply(client, messages):
-    from .llm import LLMError
-
+def _print_reply(client, messages, max_tokens):
     try:
-        reply = client.complete(messages, max_tokens=1024)
+        reply = client.complete(messages, max_tokens=max_tokens, max_reply_bytes=CHAT_REPLY_BYTES)
+    except ContextLengthExceeded:
+        print(CONTEXT_LENGTH_MESSAGE, file=sys.stderr)
+        return None
     except LLMError as error:
         print(f"Запрос к LLM завершился с ошибкой {error}", file=sys.stderr)
         return None
@@ -61,7 +61,7 @@ def _print_reply(client, messages):
     return reply
 
 
-def _chat(client):
+def _chat(client, max_tokens):
     history = []
     print("Диалог с LLM. Для выхода введите /exit или нажмите Ctrl+C.")
     try:
@@ -71,16 +71,10 @@ def _chat(client):
                 return 0
             if not prompt:
                 continue
-            if len(prompt) > MAX_PROMPT:
-                print(f"Вопрос должен содержать не больше {MAX_PROMPT} символов", file=sys.stderr)
-                continue
-
             messages = history + [{"role": "user", "content": prompt}]
-            while len(messages) > 1 and sum(len(message["content"]) for message in messages) > MAX_CHAT_CHARS:
-                messages = messages[2:]
-            reply = _print_reply(client, messages)
+            reply = _print_reply(client, messages, max_tokens)
             if reply is not None:
-                history = (messages + [{"role": "assistant", "content": reply}])[-2 * MAX_CHAT_TURNS:]
+                history = messages + [{"role": "assistant", "content": reply}]
     except (EOFError, KeyboardInterrupt):
         print()
         return 0
@@ -116,10 +110,18 @@ def main(argv=None):
     mode.add_argument("--ask", metavar="ТЕКСТ", help="запрос к LLM. Передайте «-» для чтения из stdin")
     mode.add_argument("--chat", action="store_true", help="интерактивный диалог с LLM в терминале")
     mode.add_argument("--jira-chat", action="store_true", help="диалог с LLM о тестовых задачах Jira")
+    parser.add_argument("--max-tokens", type=int, metavar="N",
+                        help=f"лимит ответа для --ask и --chat ({CHAT_OUTPUT_TOKENS} по умолчанию, "
+                             f"до {MAX_TERMINAL_OUTPUT_TOKENS})")
     parser.add_argument("--env-file", metavar="ПУТЬ", help="файл настроек для режима с LLM")
     args = parser.parse_args(argv)
     if args.llm and not args.preview:
         parser.error("--llm используется вместе с --preview")
+    if args.max_tokens is not None:
+        if args.ask is None and not args.chat:
+            parser.error("--max-tokens используется вместе с --ask или --chat")
+        if not 1 <= args.max_tokens <= MAX_TERMINAL_OUTPUT_TOKENS:
+            parser.error(f"--max-tokens принимает целое число от 1 до {MAX_TERMINAL_OUTPUT_TOKENS}")
     if args.env_file is not None and (args.offline_demo or (args.preview and not args.llm)):
         parser.error("--env-file используется в режиме с LLM")
     if args.chat or args.jira_chat or args.ask is not None:
@@ -132,14 +134,15 @@ def main(argv=None):
             from .llm import JiraChatModel
             from .task_chat import console
             return console(_configured_client(JiraChatModel, args.env_file, parser))
+        max_tokens = CHAT_OUTPUT_TOKENS if args.max_tokens is None else args.max_tokens
         if args.chat:
-            return _chat(_configured_client(LLMClient, args.env_file, parser))
-        prompt = sys.stdin.read(MAX_PROMPT + 1) if args.ask == "-" else args.ask
-        if len(prompt) > MAX_PROMPT or not prompt.strip():
-            parser.error(f"--ask принимает от 1 до {MAX_PROMPT} символов содержательного текста")
+            return _chat(_configured_client(LLMClient, args.env_file, parser), max_tokens)
+        prompt = sys.stdin.read() if args.ask == "-" else args.ask
+        if not prompt.strip():
+            parser.error("--ask требует непустой текст")
 
         client = _configured_client(LLMClient, args.env_file, parser)
-        reply = _print_reply(client, [{"role": "user", "content": prompt}])
+        reply = _print_reply(client, [{"role": "user", "content": prompt}], max_tokens)
         return 0 if reply is not None else 1
     data = load_data()
     if args.preview:

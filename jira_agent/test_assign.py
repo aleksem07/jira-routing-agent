@@ -120,7 +120,7 @@ class AssignmentTests(unittest.TestCase):
             for number in range(101, 121):
                 key = f"DEMO-{number}"
                 wire.issues[key] = issue(key, str(number))
-            with patch("jira_agent.assign.time", return_value=1000):
+            with patch("jira_agent.llm_limit.time", return_value=1000):
                 initial = worker.once()
             self.assertEqual(len(initial), 20)
             self.assertEqual(initial[0]["reason"], "llm_unavailable")
@@ -132,14 +132,14 @@ class AssignmentTests(unittest.TestCase):
                 worker.db.backup(stored)
             with closing(sqlite3.connect(path)) as stored:
                 restarted = AssignmentWorker(worker.pilot, self.model, OPERATOR, stored, mcp=wire)
-                with patch("jira_agent.assign.time", return_value=1059.5):
+                with patch("jira_agent.llm_limit.time", return_value=1059.5):
                     deferred, = restarted.once()
                 self.assertEqual(deferred, {"status": "deferred", "reason": "llm_rate_limit",
                                             "retry_after_seconds": 1, "issue": "DEMO-120"})
                 self.assertEqual(self.reply.call_count, 20)
                 self.assertEqual(stored.execute("SELECT last_key FROM cursors").fetchone(), ("DEMO-119",))
                 self.assertIsNone(stored.execute("SELECT 1 FROM manual_reviews WHERE issue='DEMO-120'").fetchone())
-                with patch("jira_agent.assign.time", return_value=1060):
+                with patch("jira_agent.llm_limit.time", return_value=1060):
                     resumed, = restarted.once()
                 self.assertEqual((resumed["status"], resumed["issue"]), ("manual", "DEMO-120"))
                 self.assertEqual(self.reply.call_count, 21)
@@ -209,6 +209,22 @@ class AssignmentTests(unittest.TestCase):
             self.reply.assert_not_called()
             self.assertEqual(wire.assignment_calls, [])
 
+    def test_truncated_hermes_reply_is_journaled_without_an_mcp_call(self):
+        model = AssignmentModel("http://127.0.0.1:8000/v1", "fixture")
+        with patch.object(model, "connection_type") as transport, scenario(model) as (worker, wire):
+            connection = transport.return_value
+            response = connection.getresponse.return_value.__enter__.return_value
+            response.status = 200
+            response.read.return_value = json.dumps({
+                "choices": [{"finish_reason": "length", "message": {"content": decision()}}],
+            }).encode()
+            result, = worker.once()
+            self.assertEqual((result["status"], result["reason"]), ("manual", "llm_output_truncated"))
+            self.assertEqual(worker.db.execute("SELECT issue, reason FROM manual_reviews").fetchall(),
+                             [(KEY, "llm_output_truncated")])
+            self.assertEqual(wire.assignment_calls, [])
+            connection.request.assert_called_once()
+
     def test_snapshot_coverage_stops_before_model_and_write(self):
         for created in ("2026-12-01T00:00:00Z", "2026-12-05T12:15:01Z"):
             with self.subTest(created=created), scenario(self.model) as (worker, wire):
@@ -227,9 +243,9 @@ class AssignmentTests(unittest.TestCase):
                 key = f"DEMO-{number}"
                 wire.issues[key] = issue(key, str(number))
             self.reply.return_value = '{"decision":"manual"}'
-            with patch("jira_agent.assign.time", return_value=1000):
+            with patch("jira_agent.llm_limit.time", return_value=1000):
                 first = worker.once()
-            with patch("jira_agent.assign.time", return_value=1060):
+            with patch("jira_agent.llm_limit.time", return_value=1060):
                 second = worker.once()
                 self.assertEqual(worker.once(), [])
                 self.assertEqual(worker.once()[0]["issue"], KEY)

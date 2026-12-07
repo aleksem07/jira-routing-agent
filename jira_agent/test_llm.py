@@ -81,7 +81,7 @@ class LLMTests(unittest.TestCase):
         self.connection.request.side_effect = request
         output = io.StringIO()
         with patch.dict("os.environ", self.settings, clear=True), redirect_stdout(output), \
-                patch("jira_agent.llm.monotonic", side_effect=lambda: clock), \
+                patch("jira_agent.llm_limit.monotonic", side_effect=lambda: clock), \
                 patch("jira_agent.demo.sleep", side_effect=wait) as sleep_mock, \
                 patch("jira_agent.jira_read.JiraReader._request", side_effect=AssertionError("Jira called")) as jira:
             self.assertEqual(main([]), 0)
@@ -145,7 +145,7 @@ class LLMTests(unittest.TestCase):
                          (["--env-file", "explicit.conf"], self.settings, "explicit", "explicit.example.test")]
                 for args, environment, model, host in cases:
                     with self.subTest(model=model), patch.dict("os.environ", environment, clear=True), \
-                            patch("jira_agent.llm.monotonic", side_effect=count(step=60)):
+                            patch("jira_agent.llm_limit.monotonic", side_effect=count(step=60)):
                         output = io.StringIO()
                         with redirect_stdout(output):
                             self.assertEqual(main(["--json", *args]), 0)
@@ -181,8 +181,8 @@ class LLMTests(unittest.TestCase):
 
         self.connection.request.side_effect = request
         with patch.dict("os.environ", self.settings, clear=True), \
-                patch("jira_agent.llm.MAX_ASSIGNMENT_MODEL_CALLS", 19), \
-                patch("jira_agent.llm.monotonic", side_effect=lambda: clock), \
+                patch("jira_agent.llm_limit.MAX_MODEL_CALLS", 19), \
+                patch("jira_agent.llm_limit.monotonic", side_effect=lambda: clock), \
                 patch("jira_agent.demo.sleep", side_effect=wait) as sleep_mock, \
                 redirect_stdout(io.StringIO()) as output:
             self.assertEqual(main(["--json"]), 1)
@@ -212,7 +212,7 @@ class LLMTests(unittest.TestCase):
 
         self.connection.request.side_effect = request
         with patch.dict("os.environ", self.settings, clear=True), \
-                patch("jira_agent.llm.monotonic", side_effect=lambda: clock), \
+                patch("jira_agent.llm_limit.monotonic", side_effect=lambda: clock), \
                 patch("jira_agent.demo.sleep", side_effect=wait) as sleep_mock, \
                 redirect_stdout(io.StringIO()) as output:
             self.assertEqual(main(["--json"]), 0)
@@ -246,10 +246,11 @@ class LLMTests(unittest.TestCase):
         self.connect.side_effect = connect
         self.connection.request.side_effect = request
         with patch.dict("os.environ", self.settings, clear=True), \
-                patch("jira_agent.llm.monotonic", side_effect=lambda: clock), \
+                patch("jira_agent.llm_limit.monotonic", side_effect=lambda: clock), \
                 patch("jira_agent.demo.sleep", side_effect=wait), redirect_stdout(io.StringIO()):
             self.assertEqual(main(["--json"]), 0)
         self.assertEqual(started, [2] + [3] * 19 + [63] * 10)
+        self.assertTrue(all(sum(start <= t < start + 60 for t in started) <= 20 for start in started))
 
     def test_offline_demo_preserves_the_original_checks_without_gateway_settings(self):
         with patch.dict("os.environ", {}, clear=True), redirect_stdout(io.StringIO()) as output:
@@ -363,6 +364,7 @@ class LLMTests(unittest.TestCase):
                 request = json.loads(body)
                 self.assertEqual(request["messages"], [{"role": "user", "content": prompt}])
                 self.assertEqual(request["model"], self.settings["LLM_MODEL"])
+                self.assertEqual(request["max_tokens"], 4096)
                 self.assertEqual(headers["Authorization"], "Bearer " + self.settings["LLM_API_KEY"])
                 self.assertNotIn("response_format", request)
                 self.assertNotIn("tools", request)
@@ -375,6 +377,39 @@ class LLMTests(unittest.TestCase):
         self.assertIn("HTTP 401", errors.getvalue())
         self.assertEqual(output.getvalue(), "")
         self.response.read.assert_not_called()
+
+    def test_ask_reads_long_stdin_and_accepts_a_large_cyrillic_reply(self):
+        question = "ф" * 24_001
+        reply = "я" * 10_000
+        raw = json.dumps({"choices": [{"finish_reason": "stop", "message": {"content": reply}}]},
+                         ensure_ascii=False).encode()
+        self.assertGreater(len(raw), 16_384)
+        self.response.read.side_effect = lambda limit: raw[:limit]
+        with patch.dict("os.environ", self.settings, clear=True), patch("sys.stdin", io.StringIO(question)), \
+                redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(main(["--ask", "-", "--max-tokens", "10000"]), 0)
+        request = json.loads(self.connection.request.call_args.args[2])
+        self.assertEqual(request["messages"], [{"role": "user", "content": question}])
+        self.assertEqual(request["max_tokens"], 10_000)
+        self.response.read.assert_called_once_with(256 * 1024 + 1)
+        self.assertEqual(output.getvalue(), reply + "\n")
+
+    def test_max_tokens_only_accepts_valid_terminal_overrides(self):
+        for args in (["--ask", "OK", "--max-tokens", "0"], ["--chat", "--max-tokens", "10001"],
+                     ["--jira-chat", "--max-tokens", "4096"]):
+            with self.subTest(args=args), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as failure:
+                main(args)
+            self.assertEqual(failure.exception.code, 2)
+        self.connect.assert_not_called()
+
+    def test_ask_explains_context_overflow_without_exposing_the_gateway_body(self):
+        self.response.status = 400
+        self.response.read.return_value = b'{"error":{"code":"context_length_exceeded","message":"raw gateway detail"}}'
+        with patch.dict("os.environ", self.settings, clear=True), redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(main(["--ask", "Проверка"]), 1)
+        self.assertIn("Превышено окно контекста модели", errors.getvalue())
+        self.assertNotIn("raw gateway detail", errors.getvalue())
+        self.connection.request.assert_called_once()
 
     def test_chat_keeps_both_turns_in_the_same_session(self):
         self.response.read.side_effect = [text_completion("Первый ответ"), text_completion("Второй ответ")]
@@ -408,18 +443,18 @@ class LLMTests(unittest.TestCase):
             {"role": "user", "content": "Уточнение"},
         ])
 
-    def test_chat_drops_old_complete_turns_when_context_grows(self):
-        questions = ["a" * 7_000, "b" * 7_000, "c" * 7_000]
-        reply = "x" * 6_000
+    def test_chat_sends_all_successful_turns_to_the_gateway(self):
+        questions = ["a" * 8_001] + [f"Вопрос {index}" for index in range(13)]
+        reply = "x" * 2_000
         self.response.read.return_value = text_completion(reply)
         with patch.dict("os.environ", self.settings, clear=True), redirect_stdout(io.StringIO()):
             with patch("sys.stdin", io.StringIO("\n".join(questions + ["/exit", ""]))):
-                self.assertEqual(main(["--chat"]), 0)
-        self.assertEqual(json.loads(self.connection.request.call_args.args[2])["messages"], [
-            {"role": "user", "content": questions[1]},
-            {"role": "assistant", "content": reply},
-            {"role": "user", "content": questions[2]},
-        ])
+                self.assertEqual(main(["--chat", "--max-tokens", "8192"]), 0)
+        self.assertEqual(self.connection.request.call_count, len(questions))
+        request = json.loads(self.connection.request.call_args.args[2])
+        self.assertEqual(request["max_tokens"], 8192)
+        self.assertEqual([message["content"] for message in request["messages"][::2]], questions)
+        self.assertEqual(request["messages"][1::2], [{"role": "assistant", "content": reply}] * (len(questions) - 1))
 
     def test_terminal_request_loads_colon_and_equals_settings(self):
         self.response.read.return_value = text_completion("OK")

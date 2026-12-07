@@ -10,7 +10,9 @@ from unicodedata import category
 from .chat_data import display
 from .demo_chat import DemoChatData
 from .jira_read import JiraAccessDenied, JiraError, parse_json
-from .llm import CompletionTruncated, LLMError
+from .llm import (
+    CHAT_OUTPUT_TOKENS, CHAT_REPLY_BYTES, CONTEXT_LENGTH_MESSAGE, CompletionTruncated, ContextLengthExceeded, LLMError,
+)
 
 
 class Clarify(Exception):
@@ -73,11 +75,11 @@ def checked_answer(text, claims):
     return None
 
 
-def model_json(model, system, data):
+def model_json(model, system, data, *, max_tokens, max_reply_bytes):
     text = model.complete([{"role": "system", "content": system},
                            {"role": "user", "content": json.dumps(data, ensure_ascii=False)}],
                           # Reasoning models charge intermediate reasoning to the same output budget.
-                          max_tokens=2048, timeout=90, max_reply_bytes=65536,
+                          max_tokens=max_tokens, timeout=90, max_reply_bytes=max_reply_bytes,
                           temperature=0, response_format={"type": "json_object"})
     try:
         answer = parse_json(text)
@@ -163,9 +165,14 @@ class Report:
         examples = {kind: [line for line in lines[:6] if len(line) <= 1200] for kind, lines in sections.items()}
         claims.extend(line for lines in examples.values() for line in lines if line not in claims)
         claims = [line for line in claims if len(line) <= 1200][:48]
+        output = []
         try:
             answer = model_json(model, COMPOSE, {"question": question, "claims": claims,
-                                                 "options": {k: HEADINGS[k] for k in sections}})
+                                                 "options": {k: HEADINGS[k] for k in sections}},
+                                max_tokens=CHAT_OUTPUT_TOKENS, max_reply_bytes=CHAT_REPLY_BYTES)
+        except ContextLengthExceeded:
+            output.append(CONTEXT_LENGTH_MESSAGE)
+            answer = {}
         except LLMError:
             answer = {}
         choices = answer.get("headings")
@@ -173,7 +180,6 @@ class Report:
             for kind in sections:
                 if choices.get(kind) in HEADINGS[kind]:
                     headings[kind] = choices[kind]
-        output = []
         summary = checked_answer(answer.get("answer"), claims)
         if summary and "coverage" not in sections:
             output.append(summary)
@@ -193,7 +199,8 @@ class TaskChat:
     def reply(self, question):
         plan = model_json(self.model, PLAN, {"question": question, "previous_view": self.view,
                                              "numbered_tasks": len(self.keys),
-                                             "one_person_selected": self.person is not None})
+                                             "one_person_selected": self.person is not None},
+                          max_tokens=2048, max_reply_bytes=64 * 1024)
         view, ref = plan.get("view"), plan.get("ref")
         if set(plan) != {"view", "ref"}:
             raise LLMError("llm_invalid_response")
@@ -246,9 +253,6 @@ def console(model):
                 return 0
             if not question:
                 continue
-            if len(question) > 8000:
-                print("Вопрос должен содержать не больше 8000 символов.")
-                continue
             try:
                 reply = chat.reply(question)
                 print("".join(c for c in reply if c == "\n" or category(c)[0] != "C"))
@@ -256,6 +260,8 @@ def console(model):
                 print(error)
             except JiraAccessDenied:
                 print("Задача недоступна или доступ отозван.")
+            except ContextLengthExceeded:
+                print(CONTEXT_LENGTH_MESSAGE)
             except CompletionTruncated:
                 print("Модель исчерпала лимит токенов до завершения ответа.")
             except LLMError as error:

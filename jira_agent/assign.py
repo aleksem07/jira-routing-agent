@@ -1,17 +1,18 @@
 """Plan and execute assignments through the Hermes MCP connection."""
 
-from math import ceil
 from threading import Event
-from time import monotonic, time
+from time import monotonic
 from uuid import uuid4
 
 from .jira_read import Budget, DeadlineExceeded, DeadlineRunner, ISSUE_KEY, JiraError
 from .journal import issue_version as jira_version, prepare_journal
-from .llm import BIDI_CONTROLS_OR_TAGS, LLMError, MAX_ASSIGNMENT_MODEL_CALLS, MODEL_WINDOW_SECONDS
+from .llm import BIDI_CONTROLS_OR_TAGS, CompletionTruncated, LLMError
+from .llm_limit import reserve_model_call
 from .router import manual
 
 
 MAX_PENDING_PER_PASS = 25
+MAX_QUEUE_PAGE_SIZE = 20
 
 
 def assignment_label(text, classify):
@@ -59,19 +60,6 @@ class AssignmentWorker:
 
     def budget(self):
         return Budget(monotonic() + self.settings.deadline, self.settings.max_requests, self.jira_calls)
-
-    def reserve_model_call(self, budget):
-        with self.db:
-            # Serialize quota reservations across workers using this journal.
-            self.db.execute("BEGIN IMMEDIATE")
-            budget.check()
-            now = time()
-            self.db.execute("DELETE FROM assignment_model_calls WHERE started_at <= ?", (now - MODEL_WINDOW_SECONDS,))
-            count, oldest = self.db.execute("SELECT COUNT(*), MIN(started_at) FROM assignment_model_calls").fetchone()
-            if count >= MAX_ASSIGNMENT_MODEL_CALLS:
-                return ceil(oldest + MODEL_WINDOW_SECONDS - now)
-            self.db.execute("INSERT INTO assignment_model_calls VALUES (?)", (now,))
-        return None
 
     def inputs(self, key, budget):
         settings, reader = self.settings, self.reader
@@ -178,7 +166,7 @@ class AssignmentWorker:
             label, candidates, workers, references = before
             if self.settings.mode() != "auto":
                 return manual("pilot_disabled")
-            retry_after = self.reserve_model_call(budget)
+            retry_after = reserve_model_call(self.db, budget)
             if retry_after is not None:
                 return {"status": "deferred", "reason": "llm_rate_limit", "retry_after_seconds": retry_after}
             choice = self.selection.choose(label, candidates, budget)
@@ -192,6 +180,8 @@ class AssignmentWorker:
                 return handoff(reason or "issue_changed")
             # A successful command requires one Jira request to verify the assignee.
             budget.require(2)
+        except CompletionTruncated:
+            return handoff("llm_output_truncated")
         except LLMError as error:
             return handoff(error.reason)
         except DeadlineExceeded:
@@ -272,9 +262,9 @@ class AssignmentWorker:
                 raise ValueError("Invalid queue cursor")
             query += f' AND key > "{last}"'
         page = self.reader._get("search", settings.reader_token, self.budget(),
-                                jql=query + " ORDER BY key ASC", fields="key", maxResults=MAX_ASSIGNMENT_MODEL_CALLS)
+                                jql=query + " ORDER BY key ASC", fields="key", maxResults=MAX_QUEUE_PAGE_SIZE)
         keys = [row["key"] for row in page["issues"]]
-        if len(keys) > MAX_ASSIGNMENT_MODEL_CALLS or len(set(keys)) != len(keys):
+        if len(keys) > MAX_QUEUE_PAGE_SIZE or len(set(keys)) != len(keys):
             raise ValueError("Invalid queue page")
         for key in keys:
             if not ISSUE_KEY.fullmatch(key) or not key.startswith(settings.project + "-"):
