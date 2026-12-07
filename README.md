@@ -27,35 +27,6 @@
 python3 -B -m jira_agent.ci
 ```
 
-## Тестовый стенд в Docker
-
-Образ содержит приложение, выборки, тесты и плагин Hermes. `jira_agent.ci` проверяет в том числе HTTP-сервис Jira в `shadow` и `operator`, команды Hermes, обработку потери ответа MCP и оценку `--llm` с подменённым HTTPS-транспортом. `jira_agent.test_stand check` дополнительно запускает штатные команды CLI и HTTP-страницу с локальной моделью-имитацией. Тестовые назначения выполняются на синтетических заявках.
-
-Синхронизируйте рабочую ветку с `origin/main`, затем соберите образ из её коммита.
-
-```sh
-revision=$(git rev-parse HEAD)
-image="jira-routing-agent:${revision}"
-git archive "$revision" | docker build --build-arg "VCS_REF=$revision" -t "$image" -
-docker image inspect --format '{{.Id}} {{index .Config.Labels "org.opencontainers.image.revision"}}' "$image"
-
-docker run --rm --network none \
-  --mount "type=bind,src=$PWD/env.example,dst=/app/env.example,readonly" \
-  --entrypoint python "$image" -B -m jira_agent.ci
-docker run --rm --network none "$image" --offline-demo
-docker run --rm --network none --entrypoint python "$image" -B -m jira_agent.test_stand check
-```
-
-Последняя команда проверяет `--ask`, `--chat`, `--jira-chat`, обе формы `--preview`, выборки `evaluation` и `evaluation --auto`, `test_assign --env-file`, а также совпадение отчётов CLI и веба по всем 30 заявкам. Проверочный прогон занимает около минуты из-за лимита запросов.
-
-### Сетевой адрес на macOS
-
-```sh
-python3 -B scripts/docker_stand.py start
-```
-
-Команда печатает адрес на порту `8767`. При наличии корпоративного VPN используется его текущий IPv4. Иначе используется IPv4 основного Ethernet- или Wi-Fi-интерфейса. Веб-страница принимает запросы из разрешённой VPN- или локальной подсети и работает с моделью-имитацией внутри контейнера. После смены адреса повторите `start`. Остановить стенд можно командой `python3 -B scripts/docker_stand.py stop`.
-
 ### Вкладка Exec в Docker Desktop
 
 Откройте `jira-routing-web` и перейдите на вкладку **Exec**. Приложение получает файл с синтетическими настройками только на чтение.
