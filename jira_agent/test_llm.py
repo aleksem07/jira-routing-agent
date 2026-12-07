@@ -72,8 +72,8 @@ class LLMTests(unittest.TestCase):
             if len(payloads) == 1:
                 self.assertEqual(payload["label"], ["revoke", "vpn"])
                 self.assertEqual(set(payload["candidates"]), {"C1", "C2"})
-                choice = {"decision": "assign", "candidate": "C2",
-                          "sources": [payload["candidates"]["C2"][0]["id"]]}
+                choice = {"decision": "assign", "candidate": "C1",
+                          "sources": [payload["candidates"]["C1"][0]["id"]]}
                 self.response.read.return_value = completion(choice)
             else:
                 self.reply_to_distribution(method, path, body, headers)
@@ -105,10 +105,37 @@ class LLMTests(unittest.TestCase):
                     self.assertRegex(work["id"], r"^S[1-9]\d*$")
         report = output.getvalue()
         self.assertEqual(sum(line.startswith("DEMO-") for line in report.splitlines()), 30)
-        self.assertIn("DEMO-001 → Илья Петров. Основания — DEMO-104 / DEMO-104-W1.", report)
+        self.assertIn("DEMO-001 → Анна Смирнова. Основания — DEMO-101 / DEMO-101-W1.", report)
         self.assertIn("DEMO-002 → ручной разбор (неполная история).", report)
         self.assertEqual(report.count("Рекомендация LLM: " + MANUAL_RECOMMENDATION), 10)
         self.assertIn("Обработано 30. Назначено 1. На ручной разбор 29. Ошибок 0.", report)
+
+    def test_preview_requires_key_before_any_data_or_model_is_loaded(self):
+        with patch("jira_agent.__main__.load_data") as load, patch("jira_agent.__main__._configured_client") as client:
+            for args in (["--preview", ""], ["--llm", "--preview", "   "]):
+                with self.subTest(args=args), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                    main(args)
+                self.assertEqual(error.exception.code, 2)
+            load.assert_not_called()
+            client.assert_not_called()
+
+    def test_distribution_refuses_lower_ranked_candidate_and_ties(self):
+        data = load_data()
+        data["issues"] = [issue for issue in data["issues"] if issue["key"] in {"DEMO-001", "DEMO-005"}]
+        model = SyntheticAssignmentModel("http://127.0.0.1/v1", "test")
+
+        def choose(messages, **options):
+            candidates = json.loads(messages[1]["content"])["candidates"]
+            worker = min(candidates, key=lambda uid: len(candidates[uid]))
+            return json.dumps({"decision": "assign", "candidate": worker, "sources": [candidates[worker][0]["id"]]})
+
+        with patch.object(model, "complete", side_effect=choose):
+            results = distribute_synthetic(data, model)["cases"]
+        self.assertEqual({row["key"]: row["reason"] for row in results},
+                         {"DEMO-001": "llm_rank_disagreement", "DEMO-005": "tie"})
+        for row in results:
+            self.assertEqual((row["status"], row["assignee"], row["attempts"], row["effects"]),
+                             ("manual", None, 0, []))
 
     def test_manual_review_models_cannot_assign_a_locally_blocked_issue(self):
         for reply, expected_error in [

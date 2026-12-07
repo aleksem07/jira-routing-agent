@@ -12,7 +12,7 @@ from uuid import UUID
 from .assign import AssignmentWorker
 from .atlassian_mcp import connect_atlassian
 from .jira_read import Budget, DeadlineRunner, ISSUE_KEY, JiraAccessDenied, JiraReader, TOKEN
-from .journal import prepare_journal
+from .journal import JournalQueue, prepare_journal
 from .llm import AssignmentModel
 from .pilot import Pilot, Settings, Snapshot
 
@@ -92,16 +92,16 @@ def review_mcp_operation(settings, reader, database, token, owner, operation, ou
     actor = operator(reader, settings, token, budget)
     if actor != owner:
         raise JiraAccessDenied
-    scope = settings.base_url + "|" + settings.project
+    queue = JournalQueue(database, settings.base_url, settings.project)
     prepare_journal(database)
-    row = database.execute("""
-        SELECT operations.issue, operations.candidate
+    row = database.execute(f"""
+        SELECT operations.scope, operations.issue, operations.candidate
         FROM operations JOIN mcp_assignments USING (scope, op)
-        WHERE operations.scope=? AND operations.op=? AND operations.state='pending'
-        """, (scope, operation)).fetchone()
+        WHERE operations.{queue.matches} AND operations.op=? AND operations.state='pending'
+        """, (*queue.aliases, operation)).fetchone()
     if row is None:
         raise ResolutionError("Ожидающая операция MCP в этой очереди не найдена.")
-    key, candidate = row
+    scope, key, candidate = row
     if not ISSUE_KEY.fullmatch(key) or not key.startswith(settings.project + "-"):
         raise JiraAccessDenied
     observed = reader._get("issue/" + key, token, budget, fields="project,issuetype,assignee")

@@ -6,7 +6,7 @@ from time import monotonic
 from unicodedata import category
 
 from .jira_read import Budget, DeadlineExceeded, ISSUE_KEY, JiraAccessDenied, JiraUnavailable, parse_json, timestamp
-from .journal import issue_version
+from .journal import JournalQueue, issue_version
 from .pilot import Completion
 
 
@@ -45,7 +45,8 @@ class ChatData:
         if any(not re.fullmatch(r"[0-9]+", item) for item in self.approvals):
             raise ValueError("Invalid approval status")
         self.db = db
-        self.scope = reader.configured_url + "|" + project
+        self.queue = JournalQueue(db, reader.base_url, project)
+        self.scope = self.queue.key
 
     def tables(self):
         if self.db is None:
@@ -106,16 +107,17 @@ class ChatData:
             approval = fields["status"]["id"] in self.approvals
             manual = None
             if fields["assignee"] is None and "manual_reviews" in tables:
-                manual = self.db.execute("SELECT reason FROM manual_reviews WHERE scope=? AND issue=? "
-                                         "AND version=?", (self.scope, key, version)).fetchone()
+                manual = self.db.execute(
+                    f"SELECT reason FROM manual_reviews WHERE {self.queue.matches} AND issue=? AND version=? "
+                    "ORDER BY scope=? DESC LIMIT 1", (*self.queue.aliases, key, version, self.scope)).fetchone()
             if manual:
                 groups["review"].append((key, REASONS.get(manual[0], manual[0])))
             if approval:
                 suffix = " (также на ручном разборе)" if manual else ""
                 groups["approval"].append((key, plain(fields["status"]["name"]) + suffix))
             if "operations" in tables and self.db.execute(
-                    "SELECT 1 FROM operations WHERE scope=? AND issue=? AND state='pending' LIMIT 1",
-                    (self.scope, key)).fetchone():
+                    f"SELECT 1 FROM operations WHERE {self.queue.matches} AND issue=? AND state='pending' LIMIT 1",
+                    (*self.queue.aliases, key)).fetchone():
                 groups["receipt"].append((key, "итог записи пока неизвестен"))
         unavailable = {}
         if not self.approvals:
@@ -176,9 +178,9 @@ class ChatData:
         if "operations" not in self.tables():
             return None
         row = self.db.execute(
-            "SELECT version,op FROM operations WHERE scope=? AND issue=? AND candidate=? "
+            f"SELECT version,op FROM operations WHERE {self.queue.matches} AND issue=? AND candidate=? "
             "AND state='assigned' ORDER BY CAST(version AS INTEGER) DESC LIMIT 1",
-            (self.scope, key, candidate)).fetchone()
+            (*self.queue.aliases, key, candidate)).fetchone()
         if row:
             # The conditional write started from an unassigned version. Even a subsequent
             # assignment back to the same person invalidates that decision's explanation.
@@ -193,7 +195,7 @@ class ChatData:
             return []
         verified = []
         rows = self.db.execute("SELECT issue,source_id,updated,label FROM decision_sources "
-                               "WHERE scope=? AND op=? ORDER BY issue", (self.scope, op))
+                               f"WHERE {self.queue.matches} AND op=? ORDER BY issue", (*self.queue.aliases, op))
         for key, ident, updated, label in rows:
             if not self.valid_key(key):
                 continue

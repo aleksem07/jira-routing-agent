@@ -31,10 +31,10 @@ class SyntheticRequestLimit:
         return max(0, self.sent_at[0] + MODEL_WINDOW_SECONDS - monotonic())
 
 
-def deferred_model_wait(database, scope, issue, actor):
-    row = database.execute("SELECT retry_at FROM assignment_deferrals WHERE scope=? AND issue=? AND actor=?",
-                           (scope, issue, actor)).fetchone()
-    if row:
+def deferred_model_wait(database, queue, issue, actor):
+    row = database.execute(f"SELECT MAX(retry_at) FROM assignment_deferrals WHERE {queue.matches} AND issue=? AND actor=?",
+                           (*queue.aliases, issue, actor)).fetchone()
+    if row[0] is not None:
         remaining = row[0] - time()
         if remaining > 0:
             return ceil(remaining)

@@ -90,6 +90,60 @@ def model_json(model, system, data, *, max_tokens, max_reply_bytes):
         raise LLMError("llm_invalid_response") from None
 
 
+def _name_forms(word):
+    # The common genitive forms in questions such as «задачи Анны Смирновой».
+    forms = {word}
+    if re.fullmatch(r"[а-яё]+", word):
+        if word.endswith(("ова", "ева", "ёва", "ина")):
+            forms.add(word[:-1] + "ой")
+        elif word.endswith("ая"):
+            forms.add(word[:-2] + "ой")
+        elif word.endswith("а") and len(word) > 1:
+            forms.add(word[:-1] + ("и" if word[-2] in "гкхжчшщ" else "ы"))
+        elif word.endswith("я"):
+            forms.add(word[:-1] + "и")
+        elif word.endswith(("ский", "цкий", "ый", "ой")):
+            forms.add(word[:-2] + "ого")
+        elif word.endswith(("й", "ь")):
+            forms.add(word[:-1] + "я")
+        elif word[-1] not in "аеёиоуыэюя":
+            forms.add(word + "а")
+    return forms
+
+
+def resolve_person(question, ref, names, previous):
+    words = set(re.findall(r"[\w]+(?:[.@-][\w]+)*", question.casefold()))
+    matches = {}
+    mentions = set()
+    for uid, name in names.items():
+        if uid is None:
+            continue
+        forms = {uid.casefold()}
+        for word in name.casefold().split():
+            forms.update(_name_forms(word))
+        found = forms & words
+        if found:
+            matches[uid] = found
+            mentions.update(found)
+    if mentions:
+        candidates = [uid for uid, found in matches.items() if found == mentions]
+    elif previous in names and previous is not None and words.intersection({"его", "её", "ее"}):
+        candidates = [previous]
+    else:
+        candidates = []
+    if len(candidates) == 1:
+        uid = candidates[0]
+        if ref is None:
+            return uid
+        if isinstance(ref, str):
+            identifier = ref.casefold().strip()
+            if identifier in {uid.casefold(), names[uid].casefold(), *names[uid].casefold().split()}:
+                return uid
+            if identifier and set(identifier.split()) <= mentions:
+                return uid
+    raise Clarify("Уточните имя или ключ сотрудника с видимыми незавершёнными задачами.")
+
+
 class Report:
     """Verified sections and their numbered references for one answer."""
 
@@ -116,7 +170,7 @@ class Report:
             elif not entries:
                 self.sections[kind] = ["В просмотренной выборке таких задач нет."]
 
-    def distribution(self, rows, view, ref, previous_person):
+    def distribution(self, rows, view, ref, previous_person, question):
         by_user = defaultdict(list)
         names = {}
         for row in rows:
@@ -125,17 +179,7 @@ class Report:
             names[uid] = display(user) if user else "Без исполнителя"
             by_user[uid].append(row["key"])
         if view == "person":
-            matches = []
-            if isinstance(ref, str):
-                requested = ref.casefold().strip()
-                for uid, name in names.items():
-                    if uid is not None and requested in {uid.casefold(), name.casefold(), *name.casefold().split()}:
-                        matches.append(uid)
-            elif ref is None and previous_person in by_user and previous_person is not None:
-                matches.append(previous_person)
-            if len(matches) != 1:
-                raise Clarify("Уточните имя или ключ сотрудника с видимыми незавершёнными задачами.")
-            self.person, = matches
+            self.person = resolve_person(question, ref, names, previous_person)
             person = self.person
             self.sections[view] = [f"{names[person]} ({person}) — {len(by_user[person])}."]
             self.claims.append(f"У сотрудника {names[person]} в выборке задач: {len(by_user[person])}.")
@@ -217,7 +261,7 @@ class TaskChat:
             if view == "waiting":
                 report.waiting(rows, complete)
             else:
-                report.distribution(rows, view, ref, self.person)
+                report.distribution(rows, view, ref, self.person, question)
             if not complete:
                 report.sections["coverage"] = ["Частичная выборка. Числа и списки относятся только к прочитанным задачам."]
         else:

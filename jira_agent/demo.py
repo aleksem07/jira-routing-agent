@@ -12,7 +12,7 @@ from .assign import model_candidates
 from .gateway import MockJira
 from .llm import LLMError
 from .model import LocalModel
-from .router import Dispatcher, Router, manual, prepare_assignment
+from .router import Dispatcher, Router, manual, prepare_assignment, rank_votes
 
 
 DATA = Path(__file__).with_name("data")
@@ -49,9 +49,14 @@ def _select_candidate(model, label, votes):
         choice = _request_with_quota(model, model.choose, label, candidates, timeout=model.max_timeout)
     except LLMError as error:
         return manual(error.reason)
+    ranked = rank_votes(votes)
+    if ranked["status"] == "manual":
+        return ranked
     if choice is None:
         return manual("llm_manual")
     worker = workers[choice["candidate"]]
+    if worker != ranked["candidate"]:
+        return manual("llm_rank_disagreement")
     selected = [references[ref][1] for ref in choice["sources"]]
     return prepare_assignment({worker: selected}, worker)
 
