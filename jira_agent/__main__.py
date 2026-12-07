@@ -97,6 +97,11 @@ def _print_distribution(report, people):
             reason = REASONS.get(case["reason"], case["reason"])
             outcome = "ручной разбор" if status == "manual" else "назначение не подтверждено"
             print(f"{key} → {outcome} ({reason}).")
+            if "recommendation" in case:
+                print(f"  Рекомендация LLM: {case['recommendation']}")
+            elif "review_error" in case:
+                error = REASONS.get(case["review_error"], case["review_error"])
+                print(f"  Ошибка рекомендации LLM ({error}).")
     print(f"\nОбработано {report['total']}. Назначено {report['assigned']}. "
           f"На ручной разбор {report['manual']}. Ошибок {report['errors']}.")
 

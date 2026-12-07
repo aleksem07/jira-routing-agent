@@ -55,6 +55,8 @@ def issue(key, id, *, status="1", created="2026-12-05T12:00:00.000+0000",
 
 
 class Wire:
+    max_timeout = 3
+
     def __init__(self, data):
         self.actors = {READER: user("reader"), OPERATOR: user("operator", "operators"),
                        REVIEWER: user("reviewer", "reviewers")}
@@ -101,7 +103,7 @@ class Wire:
         raise AssertionError(f"Unexpected Jira route {route}")
 
     def connection(self, host, port, timeout):
-        if (host, port) != ("jira.example.test", None) or not 0 < timeout <= 3:
+        if (host, port) != ("jira.example.test", None) or not 0 < timeout <= self.max_timeout:
             raise AssertionError("Unexpected TLS destination or timeout")
         connection = self
 

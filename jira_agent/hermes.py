@@ -9,7 +9,7 @@ from pathlib import Path
 from time import monotonic
 from uuid import UUID
 
-from .assign import AssignmentWorker, REVIEW_OUTCOMES, ResolutionError
+from .assign import AssignmentWorker
 from .atlassian_mcp import connect_atlassian
 from .jira_read import Budget, DeadlineRunner, ISSUE_KEY, JiraAccessDenied, JiraReader, TOKEN
 from .journal import prepare_journal
@@ -18,6 +18,11 @@ from .pilot import Pilot, Settings, Snapshot
 
 
 LOCAL_PLATFORMS = {"cli", "tui", "desktop"}
+REVIEW_OUTCOMES = ("assigned", "not_applied", "human_override")
+
+
+class ResolutionError(ValueError):
+    """The operation could not be closed after manual review."""
 
 
 class QueueBusy(Exception):

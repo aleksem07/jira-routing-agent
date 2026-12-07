@@ -156,44 +156,27 @@ class JiraReader:
         path = self.path + "/rest/api/2/" + resource
         if parameters:
             path += "?" + urlencode(parameters)
-        return self._request("GET", path, token, budget)
-
-    def assignment_operation(self, token, budget, *, on_dispatch=None, **fields):
-        """The only write destination is the conditional assignment servlet."""
-        return self._request("POST", self.path + "/plugins/servlet/jira-routing/assignment",
-                             token, budget, urlencode(fields, doseq=True), on_dispatch)
+        return self._request(path, token, budget)
 
     def connection(self, timeout):
         return http.client.HTTPSConnection(self.host, self.port, timeout=timeout)
 
-    def _request(self, method, path, token, budget, body=None, on_dispatch=None):
+    def _request(self, path, token, budget):
         if not TOKEN.fullmatch(token):
             raise JiraAccessDenied
         seconds = budget.take()
         if budget.runner is not None:
             return budget.runner.run(
-                budget, lambda: self._exchange(method, path, token, budget, body, seconds, on_dispatch),
+                budget, lambda: self._exchange(path, token, budget, seconds),
                 busy=JiraUnavailable())
-        return self._exchange(method, path, token, budget, body, seconds, on_dispatch)
+        return self._exchange(path, token, budget, seconds)
 
-    def _exchange(self, method, path, token, budget, body, seconds, on_dispatch):
+    def _exchange(self, path, token, budget, seconds):
         try:
             with closing(self.connection(seconds)) as connection:
                 headers = {"Authorization": "Bearer " + token, "Accept": "application/json",
                            "Cache-Control": "no-cache, no-store"}
-                if body is None:
-                    connection.request(method, path, headers=headers)
-                else:
-                    if budget.runner is not None:
-                        connection.connect()
-                    # Mark conservatively before the deadline check so the caller can tell
-                    # that a request could have been sent when it stops waiting.
-                    if on_dispatch is not None:
-                        on_dispatch()
-                    budget.check()
-                    headers.update({"Content-Type": "application/x-www-form-urlencoded",
-                                    "X-Routing-Request": "1"})
-                    connection.request(method, path, body=body, headers=headers)
+                connection.request("GET", path, headers=headers)
                 with connection.getresponse() as response:
                     if response.status in {401, 403, 404}:
                         raise JiraAccessDenied

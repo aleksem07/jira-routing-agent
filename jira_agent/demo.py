@@ -16,6 +16,7 @@ from .router import Dispatcher, Router, manual, prepare_assignment
 
 
 DATA = Path(__file__).with_name("data")
+LOCAL_REVIEW_REASONS = {"unclear_request", "history_incomplete", "no_eligible_employee", "no_confirmed_experience"}
 
 
 def load_data():
@@ -27,6 +28,16 @@ def observe(jira, key):
             "effects": jira.effects(key)}
 
 
+def _request_with_quota(model, request, *args, **kwargs):
+    while True:
+        try:
+            return request(*args, **kwargs)
+        except LLMError as error:
+            if error.reason != "llm_rate_limited":
+                raise
+            sleep(model.seconds_until_slot())
+
+
 def _select_candidate(model, label, votes):
     work = ((worker, vote) for worker, records in votes.items() for vote in records)
     references = {f"S{index}": (worker, vote) for index, (worker, vote) in enumerate(work, 1)}
@@ -34,14 +45,10 @@ def _select_candidate(model, label, votes):
         (ref, worker, datetime.fromtimestamp(closed, timezone.utc))
         for ref, (worker, (_, _, closed)) in references.items()
     ])
-    while True:
-        try:
-            choice = model.choose(label, candidates, timeout=model.max_timeout)
-            break
-        except LLMError as error:
-            if error.reason != "llm_rate_limited":
-                return manual(error.reason)
-            sleep(model.seconds_until_slot())
+    try:
+        choice = _request_with_quota(model, model.choose, label, candidates, timeout=model.max_timeout)
+    except LLMError as error:
+        return manual(error.reason)
     if choice is None:
         return manual("llm_manual")
     worker = workers[choice["candidate"]]
@@ -57,9 +64,17 @@ def distribute_synthetic(data, model):
         for issue in data["issues"]:
             key = issue["key"]
             decision = agent.handle(key)
-            cases.append(dict(key=key, **decision, **observe(jira, key)))
+            case = dict(key=key, **decision, **observe(jira, key))
+            if case["reason"] in LOCAL_REVIEW_REASONS:
+                try:
+                    case["recommendation"] = _request_with_quota(
+                        model, model.recommend_manual_review, issue["text"], case["reason"],
+                    )
+                except LLMError as error:
+                    case["review_error"] = error.reason
+            cases.append(case)
     counts = Counter(case["status"] for case in cases)
-    errors = sum(case["status"] not in {"assigned", "manual"} or
+    errors = sum("review_error" in case or case["status"] not in {"assigned", "manual"} or
                  (case["reason"].startswith("llm_") and case["reason"] != "llm_manual")
                  for case in cases)
     return {"mode": "synthetic_llm", "model": model.model, "total": len(cases),
