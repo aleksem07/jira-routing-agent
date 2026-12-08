@@ -1,5 +1,6 @@
 """Loopback model fixture and command-level checks for the Docker stand."""
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -13,6 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
+from time import sleep
 from wsgiref.simple_server import make_server
 
 from . import local_web
@@ -20,31 +22,6 @@ from .llm import LLMClient, SyntheticAssignmentModel
 
 
 class StandTests(unittest.TestCase):
-    lan = "en0: flags=8863<UP,RUNNING>\n\tinet 10.0.50.113 netmask 0xffff0000\n\tstatus: active\n"
-    vpn = "utun4: flags=8051<UP,RUNNING>\n\tinet 10.224.224.40 --> 10.224.224.40 netmask 0xfffffc00\n"
-    routes = "default link#21 UCSg utun4\ndefault 10.0.0.1 UGScIg en0\n"
-
-    def test_vpn_precedes_lan_and_admits_routed_peer(self):
-        from scripts.docker_stand import select_binding
-
-        binding = select_binding(self.lan + self.vpn, self.routes)
-        self.assertEqual(binding.endpoint, "10.224.224.40:8767")
-        self.assertTrue(binding.allows("10.226.83.29", binding.endpoint, None))
-        self.assertTrue(binding.allows("10.224.225.170", binding.endpoint, f"http://{binding.endpoint}"))
-        self.assertFalse(binding.allows("10.226.83.30", binding.endpoint, None))
-        self.assertFalse(binding.allows("10.226.83.29", "other.test:8767", None))
-        self.assertFalse(binding.allows("10.226.83.29", binding.endpoint, "http://other.test"))
-
-    def test_lan_fallback_uses_new_address_and_its_netmask(self):
-        from scripts.docker_stand import select_binding
-
-        binding = select_binding(self.lan.replace("10.0.50.113", "10.0.50.120"), self.routes)
-        self.assertEqual(binding.endpoint, "10.0.50.120:8767")
-        self.assertTrue(binding.allows("10.0.51.10", binding.endpoint, None))
-        self.assertFalse(binding.allows("10.226.83.29", binding.endpoint, None))
-        with self.assertRaises(ValueError):
-            select_binding(self.lan.replace("status: active", "status: inactive"), self.routes)
-
     def test_image_contains_hermes_plugin(self):
         from hermes_plugin import register
 
@@ -78,7 +55,8 @@ def fixture_reply(messages):
     if "local_reason" in data:
         return {"recommendation": "Уточните недостающие данные."}
     if "description" in data:
-        return {"label": "revoke_vpn"}
+        from .model import LocalModel
+        return {"label": "_".join(LocalModel().classify(data["description"]) or ("manual",))}
     if "claims" in data:
         return {"headings": {}, "answer": data["claims"][0] if data["claims"] else ""}
     question = data["question"]
@@ -151,9 +129,9 @@ def check_commands():
         flags = ("--env-file", str(settings))
 
         assert_equal(run("jira_agent", *flags, "--ask", "Ответь OK").strip(), "OK", "CLI ask")
-        preview = json.loads(run("jira_agent", "--preview", "DEMO-001"))
-        assert_equal(preview["proposal"]["candidate"], "anna", "CLI preview")
-        for key, decision in (("DEMO-001", "confirmed"), ("DEMO-002", "not_needed")):
+        preview = json.loads(run("jira_agent", "--preview", "DEMO-006"))
+        assert_equal(preview["proposal"]["candidate"], "olga", "CLI preview")
+        for key, decision in (("DEMO-006", "confirmed"), ("DEMO-002", "not_needed")):
             preview = json.loads(run("jira_agent", *flags, "--llm", "--preview", key))
             assert_equal((preview["llm"], preview["attempts"], preview["effects"]), (decision, 0, []), key)
         transcript = run("jira_agent", *flags, "--chat",
@@ -161,8 +139,8 @@ def check_commands():
         if "сосна" not in transcript:
             raise RuntimeError("CLI chat did not preserve the previous turn")
         transcript = run("jira_agent", *flags, "--jira-chat",
-                         stdin="Почему DEMO-001?\nПочему DEMO-002?\nЧто ждёт согласования?\nПереназначь DEMO-001\n/exit\n")
-        for text in ("Подтверждённая работа DEMO-101", "история работ неполна", "На согласовании", "только на чтение"):
+                         stdin="Почему DEMO-006?\nПочему DEMO-002?\nЧто ждёт согласования?\nПереназначь DEMO-001\n/exit\n")
+        for text in ("Подтверждённая работа DEMO-141", "история работ неполна", "На согласовании", "только на чтение"):
             if text not in transcript:
                 raise RuntimeError(f"Jira chat did not show {text!r}")
 
@@ -180,34 +158,62 @@ def check_commands():
 
         server = make_server("127.0.0.1", 0, None, server_class=local_web.WebServer,
                              handler_class=local_web.RequestHandler)
+        from scripts.docker_stand import Relay
+        tokens = {name: name * 8 for name in ("reader", "first")}
+        credentials = local_web.Credentials([
+            dict(subject=name, role="reader" if name == "reader" else "operator",
+                 sha256=hashlib.sha256(token.encode()).hexdigest()) for name, token in tokens.items()])
         app = local_web.create_app(LLMClient(base_url, "docker-fixture"),
-                                   lambda: SyntheticAssignmentModel(base_url, "docker-fixture"), server.server_port)
+                                   lambda: SyntheticAssignmentModel(base_url, "docker-fixture"), server.server_port,
+                                   credentials, directory)
         server.set_app(app)
-        with running(server) as port:
-            def request(path, data=None):
-                connection = HTTPConnection("127.0.0.1", port, timeout=180)
+        proxy = ThreadingHTTPServer(("127.0.0.1", 0), Relay)
+        proxy.upstream = f"127.0.0.1:{server.server_port}"
+        with running(server), running(proxy) as port:
+            def request(path, data=None, token=None, status=200, target=port):
+                connection = HTTPConnection("127.0.0.1", target, timeout=240)
                 try:
                     if data is None:
                         connection.request("GET", path)
                     else:
-                        connection.request("POST", path, json.dumps(data), {"Content-Type": "application/json"})
+                        headers = {"Content-Type": "application/json"}
+                        if token:
+                            headers["Authorization"] = "Bearer " + token
+                        connection.request("POST", path, json.dumps(data), headers)
                     with connection.getresponse() as response:
-                        assert_equal(response.status, 200, path)
+                        assert_equal(response.status, status, path)
+                        if status == 429:
+                            assert int(response.getheader("Retry-After")) >= 1
                         return response.read()
                 finally:
                     connection.close()
 
             if b"/api/distribute" not in request("/"):
                 raise RuntimeError("The local page is missing the distribution action")
-            assert_equal(json.loads(request("/api/ask", {"question": "Ответь OK"})), {"answer": "OK"}, "web ask")
-            with ThreadPoolExecutor(2) as pool:
+            for target in (port, server.server_port):
+                for token in (None, "invalid" * 8):
+                    request("/api/ask", {"question": "test"}, token, 401, target)
+                    request("/api/distribute", {}, token, 401, target)
+                request("/api/distribute", {}, tokens["reader"], 403, target)
+            with ThreadPoolExecutor(12) as pool:
                 cli = pool.submit(run, "jira_agent", *flags, "--json")
-                web = pool.submit(request, "/api/distribute", {})
+                web = pool.submit(request, "/api/distribute", {}, tokens["first"])
+                # Wait until this run has acquired admission, including on slow hosts.
+                for _ in range(500):
+                    if list(Path(directory).glob("*.jsonl")):
+                        break
+                    sleep(.01)
+                others = [pool.submit(request, "/api/distribute", {}, tokens["first"], 429) for _ in range(9)]
+                assert_equal(json.loads(request("/api/ask", {"question": "OK"}, tokens["reader"])), {"answer": "OK"}, "chat")
+                if web.done():
+                    raise RuntimeError("Distribution finished before chat")
+                for other in others:
+                    other.result()
                 report = json.loads(cli.result())
-                report.pop("model")
-                assert_equal(json.loads(web.result()), report, "CLI and web reports")
+                public = json.loads(web.result())
+                assert_equal(public, local_web.public_report(report, public["run_id"]), "public CLI projection")
             assert_equal([report[key] for key in ("total", "assigned", "manual", "errors")],
-                         [30, 18, 12, 0], "distribution counts")
+                         [30, 7, 23, 0], "distribution counts")
             print("HTTP page and both actions passed. CLI and web matched on all 30 cases.", flush=True)
 
 
@@ -215,12 +221,18 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("check", "serve"))
     parser.add_argument("--env-file", default="/run/secrets/llm.conf")
+    parser.add_argument("--dataset-file")
+    parser.add_argument("--dataset-version", default=local_web.CURRENT_DATASET)
     args = parser.parse_args(argv)
     if args.action == "check":
         check_commands()
     else:
         with running(ThreadingHTTPServer(("127.0.0.1", 8770), Gateway)):
-            local_web.main(["--bind", "0.0.0.0", "--env-file", args.env_file])
+            local_web.main(["--env-file", args.env_file,
+                            "--access-file", "/run/secrets/access.json", "--audit-dir", "/audit",
+                            "--dataset-version", args.dataset_version] +
+                           (["--dataset-file", args.dataset_file] if args.dataset_file else []),
+                           bind="0.0.0.0" if Path("/.dockerenv").exists() else "127.0.0.1")
 
 
 if __name__ == "__main__":

@@ -7,7 +7,8 @@ import sqlite3
 import threading
 from contextlib import contextmanager
 
-from .router import completed_work
+from .model import LocalModel
+from .router import MIN_CARDS, SENSITIVE_ACTIONS, completed_work
 
 
 PROJECT = "DEMO"
@@ -72,9 +73,20 @@ class MockJira:
             (i["key"], _encode(i), i.get("assignee"), i.get("version", 0))
             for i in dataset["issues"]
         ))
+        cards = {}
+        conflict = False
+        for card in dataset["history"]:
+            logs = {}
+            for entry in card["worklogs"]:
+                previous = logs.setdefault(entry["id"], entry)
+                conflict |= previous != entry
+            normalized = dict(card, worklogs=list(logs.values()))
+            conflict |= cards.setdefault(card["key"], normalized) != normalized
+        if conflict:
+            self._db.execute("UPDATE history_revision SET rev=-1")
         self._db.executemany("INSERT INTO history VALUES (?,?,?,?,?)", (
             (h["key"], h["project"], h["closed"], READERS.issubset(h["readers"]), _encode(h))
-            for h in dataset["history"]
+            for h in cards.values()
         ))
         self._db.execute("PRAGMA user_version=1")
 
@@ -104,7 +116,10 @@ class MockJira:
 
     def history_revision(self):
         with self._transaction(write=False):
-            return self._db.execute("SELECT rev FROM history_revision").fetchone()[0]
+            revision = self._db.execute("SELECT rev FROM history_revision").fetchone()[0]
+            if revision < 0:
+                raise OSError("Conflicting synthetic history")
+            return revision
 
     def history_page(self, key, offset, limit):
         if offset < 0 or limit < 1:
@@ -163,17 +178,20 @@ class MockJira:
                 entry["readers"] = []
             self._db.execute("UPDATE history SET shared=?,body=? WHERE key=?",
                              (READERS.issubset(history["readers"]), _encode(history), history_key))
-            self._db.execute("UPDATE history_revision SET rev=rev+1")
+            self._db.execute("UPDATE history_revision SET rev=rev+1 WHERE rev >= 0")
 
-    def _supports(self, key, worklog_id, employee, created):
+    def _supports(self, key, worklog_id, employee, created, label):
         history = self._history(key)
-        if self._worklog(history, worklog_id, READERS) is None:
+        if (self._worklog(history, worklog_id, READERS) is None
+                or LocalModel().classify(history["text"]) != label):
             return False
         history["worklogs"] = [w for w in history["worklogs"] if READERS.issubset(w["readers"])]
         return completed_work(history, created) == (employee, worklog_id)
 
     def _evidence_valid(self, plan, issue, employee, refs):
-        if not refs or not plan.get("sources"):
+        label = LocalModel().classify(issue["text"])
+        if (not label or label[0] in SENSITIVE_ACTIONS or len(refs) < MIN_CARDS
+                or not plan.get("sources")):
             return False
         winner_refs = []
         seen = set()
@@ -183,7 +201,7 @@ class MockJira:
             key, worklog_id, author = source
             if key in seen or author not in issue["eligible"]:
                 return False
-            if not self._supports(key, worklog_id, author, issue["created"]):
+            if key == issue["key"] or not self._supports(key, worklog_id, author, issue["created"], label):
                 return False
             if author == employee:
                 winner_refs.append([key, worklog_id])
@@ -281,11 +299,11 @@ class MockJira:
             revision = self._db.execute("SELECT rev FROM history_revision").fetchone()[0]
             if issue["version"] != expected_version or issue["assignee"] is not None:
                 status = "conflict"
-            elif (revision != plan.get("history_revision") or member is None or employee not in issue["eligible"]
+            elif (revision < 0 or revision != plan.get("history_revision") or member is None or employee not in issue["eligible"]
                   or not self._evidence_valid(plan, issue, employee, refs)):
                 status = "denied"
             else:
-                self._effect(key, employee, "agent")
+                self._effect(key, employee, "simulator")
                 status = "assigned"
             self._db.execute("INSERT INTO operations VALUES (?,?,?)", (operation_id, payload, status))
             return status

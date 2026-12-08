@@ -84,18 +84,18 @@ class ChatTests(unittest.TestCase):
         self.data = ChatData(self.reader, REVIEWER, "DEMO", "")
 
     def test_person_reference_must_agree_with_question_and_previous_selection(self):
-        model = scripted_model([("person", "ilya"), ("person", "anna"), ("person", None), ("person", "anna")])
+        model = scripted_model([("person", "ilya"), ("person", "olga"), ("person", None), ("person", "olga")])
         chat = TaskChat(DemoChatData(), model)
         with self.assertRaises(Clarify):
-            chat.reply("Какие задачи у Анны Смирновой?")
+            chat.reply("Какие задачи у Ольги Морозовой?")
         self.assertEqual(model.complete.call_count, 1)
-        self.assertIn("Анна Смирнова (anna)", chat.reply("Какие задачи у Анны Смирновой?"))
-        self.assertIn("Анна Смирнова (anna)", chat.reply("Покажи её задачи"))
+        self.assertIn("Ольга Морозова (olga)", chat.reply("Какие задачи у Ольги Морозовой?"))
+        self.assertIn("Ольга Морозова (olga)", chat.reply("Покажи её задачи"))
         with self.assertRaises(Clarify):
             chat.reply("Какие задачи у ilya?")
 
     def test_console_uses_demo_queue_and_configured_llm(self):
-        model = scripted_model([("summary", None), ("detail", "DEMO-001"), ("person", None), ("waiting", None)])
+        model = scripted_model([("summary", None), ("detail", "DEMO-006"), ("person", None), ("waiting", None)])
         output = io.StringIO()
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -105,7 +105,7 @@ class ChatTests(unittest.TestCase):
                 patch("jira_agent.llm.http.client.HTTPConnection") as gateway, \
                 patch("jira_agent.jira_read.JiraReader._request", side_effect=AssertionError("Jira request")), \
                 patch("getpass.getpass", side_effect=AssertionError("PAT prompt")), redirect_stdout(output), \
-                patch("builtins.input", side_effect=["Кому распределены задачи?", "Почему DEMO-001?",
+                patch("builtins.input", side_effect=["Кому распределены задачи?", "Почему DEMO-006?",
                                                      "Покажи её задачи", "Что ждёт согласования?", "/exit"]):
             connection = gateway.return_value
             response = connection.getresponse.return_value.__enter__.return_value
@@ -136,9 +136,9 @@ class ChatTests(unittest.TestCase):
                              [64 * 1024 + 1, 256 * 1024 + 1] * 4)
         text = output.getvalue()
         self.assertIn("В выборке незавершённых задач: 30.", text)
-        self.assertIn("Анна Смирнова (anna) — 3", text)
-        self.assertIn("Без исполнителя — 12", text)
-        self.assertIn("Подтверждённая работа DEMO-101", text)
+        self.assertIn("Ольга Морозова (olga) — 3", text)
+        self.assertIn("Без исполнителя — 23", text)
+        self.assertIn("Подтверждённая работа DEMO-141", text)
         self.assertIn("DEMO-002 — На согласовании", text)
         self.assertEqual(model.complete.call_count, 8)
         self.assertNotIn(REVIEWER, text)
@@ -178,13 +178,13 @@ class ChatTests(unittest.TestCase):
         summary, separator, detail = text.partition("Что известно о назначении\n")
         self.assertTrue(separator)
         self.assertIn("Распределение незавершённых задач", summary)
-        self.assertIn("[1] DEMO-001, [2] DEMO-004", summary)
-        self.assertTrue(detail.startswith("[1] DEMO-004\n"))
-        self.assertIn("Подтверждённая работа DEMO-101", detail)
+        self.assertIn("[1] DEMO-003, [2] DEMO-015", summary)
+        self.assertTrue(detail.startswith("[1] DEMO-015\n"))
+        self.assertIn("Подтверждённая работа DEMO-111", detail)
         self.assertEqual(connection.request.call_count, 5)
 
     def test_console_explains_context_overflow_without_retrying_either_phase(self):
-        question = "Почему DEMO-001? " + "я" * 8001
+        question = "Почему DEMO-006? " + "я" * 8001
         settings = {"LLM_BASE_URL": "http://127.0.0.1:8000/v1", "LLM_MODEL": "synthetic"}
         for overflow_on in (1, 2):
             with self.subTest(overflow_on=overflow_on), patch.dict(os.environ, settings, clear=True), \
@@ -204,14 +204,14 @@ class ChatTests(unittest.TestCase):
                         response.status = 200
                         response.read.return_value = json.dumps({"choices": [{
                             "finish_reason": "stop",
-                            "message": {"content": '{"view":"detail","ref":"DEMO-001"}'},
+                            "message": {"content": '{"view":"detail","ref":"DEMO-006"}'},
                         }]}).encode()
 
                 connection.request.side_effect = request
                 self.assertEqual(main(["--jira-chat"]), 0)
                 self.assertEqual(connection.request.call_count, overflow_on)
                 self.assertIn("Превышено окно контекста модели", output.getvalue())
-                self.assertEqual("Подтверждённая работа DEMO-101" in output.getvalue(), overflow_on == 2)
+                self.assertEqual("Подтверждённая работа DEMO-141" in output.getvalue(), overflow_on == 2)
 
     def test_offline_demo_does_not_prompt_or_configure_the_llm(self):
         output = io.StringIO()

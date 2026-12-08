@@ -19,6 +19,8 @@ def plain(value):
 
 
 REASONS = {
+    "sensitive_action": "операция требует решения дежурного",
+    "insufficient_evidence": "требуются две независимые завершённые заявки",
     "unclear_request": "неясны действие или система",
     "no_eligible_employee": "нет подходящего исполнителя",
     "tie": "у кандидатов равные основания",

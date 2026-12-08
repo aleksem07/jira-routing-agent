@@ -27,6 +27,26 @@
 python3 -B -m jira_agent.ci
 ```
 
+### Учебный веб-стенд
+
+Соберите проверенный коммит в Docker Desktop на macOS. Команда `issue` показывает персональный токен в терминале владельца и записывает в реестр его SHA-256. Выдайте каждому участнику свой ID и роль.
+
+```sh
+revision=$(git rev-parse HEAD)
+docker build --build-arg VCS_REF="$revision" -t "jira-routing-agent:$revision" .
+python3 scripts/docker_stand.py issue demo-reader reader
+python3 scripts/docker_stand.py issue demo-operator operator
+python3 scripts/docker_stand.py start
+```
+
+Откройте показанный локальный адрес и введите токен. Прокси слушает `127.0.0.1:8767`, порт контейнера опубликован на `127.0.0.1:8766`. Для удалённой публикации требуется настроить HTTPS и проверку разрешённого Origin на доверенном прокси. Повторный `issue` для того же ID заменяет токен. Выполните `start`, чтобы применить обновлённый реестр. Закрытый журнал хранится в `/tmp/jira-routing-docker-<uid>/audit`. Остановить экземпляр можно командой `python3 scripts/docker_stand.py stop`.
+
+Для отката набора выполните `python3 scripts/docker_stand.py start --dataset-version 39b03f6`. Команда берёт файл из Git, приложение сверяет SHA-256 с реестром проверенных версий. Для возврата к текущему набору выполните обычный `start`. На тестовом шлюзе ожидаются 7 назначений, 23 ручных разбора и 0 ошибок. Команды, HTTP, роли и параллельность проверяет следующая команда.
+
+```sh
+docker run --rm --network none --entrypoint python "jira-routing-agent:$revision" -B -m jira_agent.test_stand check
+```
+
 ### Вкладка Exec в Docker Desktop
 
 Откройте `jira-routing-web` и перейдите на вкладку **Exec**. Приложение получает файл с синтетическими настройками только на чтение.

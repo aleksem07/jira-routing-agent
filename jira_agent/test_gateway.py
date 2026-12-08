@@ -15,7 +15,7 @@ READERS = ["router", "manager"]
 
 def historical(key, user, closed, **fields):
     row = {
-        "key": key, "project": "DEMO", "closed": closed, "text": "synthetic history",
+        "key": key, "project": "DEMO", "closed": closed, "text": "Выдать VPN",
         "readers": list(READERS), "changes": [{"at": 1, "employee": user}],
         "worklogs": [{"id": "w", "at": 2, "recorded": 4, "employee": user,
                       "kind": "completed", "readers": list(READERS)}],
@@ -28,12 +28,12 @@ class GatewayTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.path = Path(temp.name) / "mock.sqlite"
-        issue = dict(key="NEW", project="DEMO", created=10, text="synthetic", eligible=["A", "B"])
+        issue = dict(key="NEW", project="DEMO", created=10, text="Выдать VPN", eligible=["A", "B"])
         self.data = {
             "people": [dict(id=u, name=u, active=True, group=True) for u in ("A", "B")],
             "issues": [issue, dict(issue, key="FAIL", fail_page=1), dict(issue, key="FOREIGN", project="X")],
             "history": [historical("H1", "A", 3), historical("H2", "B", 3),
-                        historical("OTHER", "A", 7, text="unrelated action"),
+                        historical("H3", "A", 4), historical("OTHER", "A", 7, text="unrelated action"),
                         historical("PRIVATE", "B", 8, readers=["router"]), historical("LATE", "A", 10)],
         }
         self.data["history"][0]["changes"].append(dict(at=10, employee="B"))
@@ -49,23 +49,38 @@ class GatewayTests(unittest.TestCase):
 
     def prepare(self, **overrides):
         plan = dict(status="prepared", candidate="A", operation_id="op", version=0,
-                    history_revision=self.jira.history_revision(), evidence=[["H1", "w"]],
-                    sources=[["H1", "w", "A"], ["H2", "w", "B"]])
+                    history_revision=self.jira.history_revision(), evidence=[["H1", "w"], ["H3", "w"]],
+                    sources=[["H1", "w", "A"], ["H2", "w", "B"], ["H3", "w", "A"]])
         self.jira.reserve("NEW", dict(plan, **overrides))
         self.assertTrue(self.jira.claim("NEW"))
 
     def submit(self, client=None, **overrides):
         args = dict(key="NEW", employee="A", expected_version=0, operation_id="op",
-                    evidence=[["H1", "w"]])
+                    evidence=[["H1", "w"], ["H3", "w"]])
         return (client or self.jira).assign(**dict(args, **overrides))
+
+    def test_executor_enforces_independent_sources_and_sensitive_actions(self):
+        for reason in ("single", "wrong_label", "sensitive"):
+            self.path = self.path.with_name(reason + ".sqlite")
+            if reason == "sensitive":
+                self.data["issues"][0]["text"] = "Отозвать VPN"
+                for card in self.data["history"]:
+                    card["text"] = "Отозвать VPN"
+            self.jira = self.open(self.data)
+            refs = [["H1", "w"]]
+            if reason != "single":
+                refs.append(["OTHER" if reason == "wrong_label" else "H3", "w"])
+            self.prepare(evidence=refs, sources=[[*ref, "A"] for ref in refs])
+            self.assertEqual(self.submit(evidence=refs), "denied")
+            self.assertEqual(self.jira.effects("NEW"), [])
 
     def test_domain_scope_and_real_pagination(self):
         page1, cursor = self.jira.history_page("NEW", 0, 1)
         self.assertEqual([r["key"] for r in page1], ["H1"])
         self.assertEqual([w["id"] for w in page1[0]["worklogs"]], ["w"])
         self.assertEqual(page1[0]["changes"], [{"at": 1, "employee": "A"}])
-        page2, end = self.jira.history_page("NEW", cursor, 2)
-        self.assertEqual([r["key"] for r in page2], ["H2", "OTHER"])
+        page2, end = self.jira.history_page("NEW", cursor, 3)
+        self.assertEqual([r["key"] for r in page2], ["H2", "H3", "OTHER"])
         self.assertIsNone(end)
         self.assertEqual(self.jira.members(), ["A", "B"])
         self.assertTrue(self.jira.reference_visible("PRIVATE", "w", "router"))
@@ -90,7 +105,7 @@ class GatewayTests(unittest.TestCase):
         again = self.open({})
         self.assertEqual(self.submit(again), "assigned")
         self.assertEqual(self.submit(again, employee="B"), "conflict")
-        self.assertEqual(again.effects("NEW"), [{"actor": "agent", "employee": "A"}])
+        self.assertEqual(again.effects("NEW"), [{"actor": "simulator", "employee": "A"}])
         self.assertEqual(again.issue("NEW")["version"], 1)
         self.assertEqual(again.attempts("NEW"), 7)
         self.assertEqual(again.operation("op"), dict(key="NEW", employee="A", status="assigned"))
