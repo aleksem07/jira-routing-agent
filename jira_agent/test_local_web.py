@@ -1,117 +1,122 @@
+import hashlib
 import io
 import json
+import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import redirect_stdout
+from pathlib import Path
 from threading import Event
 from unittest.mock import Mock, patch
 
-from .__main__ import main
-from .llm import LLMError, SyntheticAssignmentModel
-from .local_web import PORT, create_app
+from .llm import LLMError
+from .local_web import PAGE, PORT, create_app
+from .stand_security import Admission, Busy, Credentials
 from .test_stand import choose_candidate
+
+
+def identities():
+    names = ("reader", "first", "second")
+    return Credentials([dict(subject=name, role="reader" if name == "reader" else "operator",
+                             sha256=hashlib.sha256((name * 8).encode()).hexdigest()) for name in names])
 
 
 class LocalWebTests(unittest.TestCase):
     def setUp(self):
-        self.ask_model = Mock()
-        self.distribution_model = Mock()
-        self.app = create_app(self.ask_model, self.distribution_model, PORT)
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.ask = Mock()
+        self.ask.complete.return_value = "OK"
+        self.model = Mock()
+        self.model.model = "fixture"
+        self.model.choose.side_effect = lambda label, candidates, **opts: choose_candidate(candidates)
+        self.model.recommend_manual_review.return_value = "private model text"
+        self.factory = Mock(return_value=self.model)
+        self.app = create_app(self.ask, self.factory, PORT, identities(), self.temp.name)
 
-    def request(self, path, body=b"{}", method="POST", **overrides):
-        environ = {
-            "REQUEST_METHOD": method,
-            "PATH_INFO": path,
-            "HTTP_HOST": f"127.0.0.1:{PORT}",
-            "CONTENT_TYPE": "application/json",
-            "CONTENT_LENGTH": str(len(body)),
-            "wsgi.input": io.BytesIO(body),
-            **overrides,
-        }
+    def request(self, lane, name=None, **options):
+        body = json.dumps({"question": "test"} if lane == "ask" else {}).encode()
+        env = dict(PATH_INFO="/api/" + lane, REQUEST_METHOD="POST", HTTP_HOST=f"127.0.0.1:{PORT}",
+                   CONTENT_LENGTH=str(len(body)), CONTENT_TYPE="application/json")
+        if name:
+            env["HTTP_AUTHORIZATION"] = "Bearer " + name * 8
         start = Mock()
-        payload = b"".join(self.app(environ, start))
+        data = b"".join(self.app({**env, "wsgi.input": io.BytesIO(body), **options}, start))
         status, headers = start.call_args.args
-        self.assertIn(("Cache-Control", "no-store"), headers)
-        return int(status[:3]), payload
+        return int(status[:3]), dict(headers), json.loads(data)
 
-    def test_only_local_json_posts_can_start_work(self):
-        forbidden = [
-            self.request("/api/ask", HTTP_HOST="example.test"),
-            self.request("/api/distribute", HTTP_ORIGIN="http://example.test"),
-            self.request("/api/distribute", CONTENT_TYPE="text/plain"),
-            self.request("/api/distribute", method="GET"),
-            self.request("/api/ask", b'{"question":" "}'),
-        ]
-        self.assertEqual([status for status, _ in forbidden], [403, 403, 415, 404, 400])
-        self.ask_model.complete.assert_not_called()
-        self.distribution_model.assert_not_called()
+    def test_denials_precede_work(self):
+        with patch("jira_agent.local_web.load_data") as load:
+            for lane in ("ask", "distribute"):
+                for name in (None, "invalid"):
+                    code, headers, _ = self.request(lane, name)
+                    self.assertEqual((code, headers["WWW-Authenticate"]), (401, "Bearer"))
+            self.assertEqual(self.request("distribute", "reader")[0], 403)
+            self.assertEqual(self.request("distribute", "first", HTTP_ORIGIN="https://elsewhere.test")[0], 403)
+            self.ask.complete.assert_not_called()
+            self.factory.assert_not_called()
+            load.assert_not_called()
+            self.assertEqual(list(Path(self.temp.name).iterdir()), [])
 
-    def test_page_and_public_operations(self):
-        status, page = self.request("/", method="GET")
-        self.assertEqual(status, 200)
-        self.assertIn(b"/api/ask", page)
-        self.assertIn(b"/api/distribute", page)
-        self.ask_model.complete.return_value = "OK"
-        status, reply = self.request("/api/ask", b'{"question":"Reply OK"}')
-        self.assertEqual((status, json.loads(reply)), (200, {"answer": "OK"}))
-        self.assertEqual(self.ask_model.complete.call_args.args[0], [{"role": "user", "content": "Reply OK"}])
-        with patch("jira_agent.local_web.distribute_synthetic", return_value={"model": "test", "total": 30}) as run:
-            status, reply = self.request("/api/distribute")
-        self.assertEqual((status, json.loads(reply)), (200, {"total": 30}))
-        dataset, model = run.call_args.args
-        self.assertEqual(len(dataset["issues"]), 30)
-        self.assertIs(model, self.distribution_model.return_value)
+    def test_answer_with_markup_stays_json_and_page_uses_a_text_sink(self):
+        self.ask.complete.return_value = "<strong>учебный текст</strong>"
+        code, headers, reply = self.request("ask", "reader")
+        self.assertEqual((code, reply["answer"]), (200, self.ask.complete.return_value))
+        self.assertIn("application/json", headers["Content-Type"])
+        self.assertIn(b"result.textContent = response.ok", PAGE)
+        self.assertNotIn(b"innerHTML", PAGE)
 
-    def test_partial_report_matches_cli_and_keeps_reason(self):
-        model = Mock(spec=SyntheticAssignmentModel)
-        model.model = "fixture"
+    def test_private_events_and_public_projection(self):
+        for subject in ("first", "second"):
+            status, _, reply = self.request("distribute", subject)
+            self.assertEqual((status, reply["assigned"], reply["manual"], reply["errors"]), (200, 7, 23, 0))
+            self.assertEqual(set(reply), {"run_id", "cases", "total", "mode", "assigned", "manual", "errors"})
+            for case in reply["cases"]:
+                self.assertEqual(set(case), {"key", "status", "reason", "hint"})
+                if case["key"] in ("DEMO-005", "DEMO-029"):
+                    self.assertEqual(case["reason"], "tie")
+                    self.assertIn("вручную", case["hint"])
+            self.assertNotIn("private model text", str(reply))
+            events = [json.loads(row) for row in (Path(self.temp.name) / (reply["run_id"] + ".jsonl")).read_text().splitlines()]
+            self.assertEqual({row["initiator"] for row in events}, {subject})
+            self.assertEqual({row["executor"] for row in events}, {"simulator"})
+            decisions = [row for row in events if row["event"] == "decision"]
+            self.assertEqual(len({row["decision_id"] for row in decisions}), 30)
+            self.assertEqual(sum(row["effects"] for row in decisions), 7)
+            self.assertTrue(all(row["operation_id"] for row in decisions if row["effects"]))
 
-        def choose(label, candidates, **options):
-            choice = choose_candidate(candidates)
-            return choice if choice["decision"] == "assign" else None
-
-        def recommend(description, reason):
-            if reason == "history_incomplete":
-                raise LLMError("llm_invalid_response")
-            return "Проверьте исходные данные."
-
-        model.choose.side_effect = choose
-        model.recommend_manual_review.side_effect = recommend
-        self.distribution_model.return_value = model
-        output = io.StringIO()
-        with patch.object(SyntheticAssignmentModel, "from_environment", return_value=model), redirect_stdout(output):
-            self.assertEqual(main(["--env-file", "synthetic", "--json"]), 1)
-        expected = json.loads(output.getvalue())
-        expected.pop("model")
-        status, reply = self.request("/api/distribute")
-        self.assertEqual((status, json.loads(reply)), (200, expected))
-        cases = {case["key"]: case for case in expected["cases"]}
-        self.assertEqual((expected["total"], expected["errors"]), (30, 1))
-        self.assertEqual(cases["DEMO-001"]["assignee"], "anna")
-        case = cases["DEMO-002"]
-        self.assertEqual((case["reason"], case["review_error"], case["attempts"], case["effects"]),
-                         ("history_incomplete", "llm_invalid_response", 0, []))
-
-    def test_busy_slot_released_after_model_error(self):
+    def test_chat_available_during_burst_and_failure(self):
         entered, release = Event(), Event()
 
         def fail(*args, **kwargs):
             entered.set()
             self.assertTrue(release.wait(5))
-            raise LLMError("llm_unavailable", 401) from ValueError("synthetic raw provider body")
+            raise LLMError("llm_unavailable")
 
-        self.ask_model.complete.side_effect = fail
-        body = b'{"question":"Reply OK"}'
-        with ThreadPoolExecutor(1) as pool:
-            first = pool.submit(self.request, "/api/ask", body)
+        with patch("jira_agent.local_web.distribute_synthetic", side_effect=fail), ThreadPoolExecutor(10) as pool:
+            first = pool.submit(self.request, "distribute", "first")
             try:
                 self.assertTrue(entered.wait(5))
-                self.assertEqual(self.request("/api/distribute")[0], 409)
+                others = list(pool.map(lambda _: self.request("distribute", "first"), range(9)))
+                self.assertTrue(all(code == 429 and int(headers["Retry-After"]) > 0 for code, headers, _ in others))
+                self.assertEqual(self.request("ask", "reader")[0], 200)
             finally:
                 release.set()
-            status, response = first.result(timeout=5)
-        self.assertEqual((status, json.loads(response)["error"]), (502, "llm_unavailable"))
-        self.assertNotIn(b"synthetic raw", response)
-        self.ask_model.complete.side_effect = None
-        self.ask_model.complete.return_value = "OK"
-        self.assertEqual(self.request("/api/ask", body)[0], 200)
+            self.assertEqual(first.result()[0], 502)
+        self.assertEqual(self.request("distribute", "second")[0], 200)
+
+    def test_reserved_budget_window(self):
+        now = [0]
+        gate = Admission(lambda: now[0])
+        for _ in range(16):
+            gate.before_send("distribute", 30)
+        with self.assertRaises(LLMError):
+            gate.before_send("distribute", 30)
+        for _ in range(4):
+            gate.before_send("ask", 30)
+        with self.assertRaises(Busy):
+            gate.before_send("ask", 30)
+        with gate.enter("distribute", "first"):
+            pass
+        now[0] = 60
+        with gate.enter("distribute", "first"):
+            self.assertEqual(gate.before_send("distribute", 90), 30)

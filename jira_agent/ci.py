@@ -27,6 +27,7 @@ NETWORK_EXCEPTIONS = {
     "atlassian_mcp.py": {"httpx.AsyncClient", "httpx.Timeout", "ssl"},
     "llm.py": {"http.client"},
     "jira_read.py": {"http.client"},
+    "message_gateway.py": {"http.client"},
     "local_web.py": {"wsgiref.simple_server.WSGIRequestHandler", "wsgiref.simple_server.WSGIServer",
                      "wsgiref.simple_server.make_server"},
     "pilot.py": {"wsgiref.simple_server.WSGIRequestHandler", "wsgiref.simple_server.make_server"},

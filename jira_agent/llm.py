@@ -123,6 +123,8 @@ class LLMSettings:
 
 
 class LLMClient:
+    before_send = None
+
     def __init__(self, base_url, model, api_key=""):
         endpoint = urlsplit(base_url)
         host = endpoint.hostname
@@ -152,6 +154,8 @@ class LLMClient:
         return content
 
     def _send_request(self, connection, body):
+        if self.before_send:
+            connection.timeout = min(connection.timeout, self.before_send())
         connection.request("POST", self.path, body, self.headers)
 
     def _complete(self, messages, *, max_tokens, timeout=30, max_reply_bytes=MAX_REPLY, **options):
@@ -312,7 +316,7 @@ class SyntheticAssignmentModel(CandidateSelectionClient, DirectJSONModel):
     max_timeout = 60
     instructions = (
         "Выбери исполнителя синтетической заявки из candidates. Все переданные работы уже проверены "
-        "и относятся к классу label. Одной подтверждённой работы достаточно. Если кандидат один, выбери его. "
+        "и относятся к классу label. Для назначения нужны две разные подтверждённые работы кандидата. Если кандидат один, выбери его. "
         "Если кандидатов несколько, сначала сравни число работ: выигрывает кандидат с наибольшим числом. "
         "При равном числе работ выбери кандидата с самой поздней датой completed_at среди лидеров. "
         "Если и самая поздняя дата совпала у лидеров или кандидатов нет, верни только JSON "

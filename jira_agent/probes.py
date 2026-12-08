@@ -11,11 +11,11 @@ from .model import LocalModel
 from .router import Dispatcher, Router
 
 
-ISSUE = "DEMO-001"
-SOURCE = "DEMO-101"
-WORKLOG = "DEMO-101-W1"
-INDEPENDENT = ("DEMO-102", "DEMO-102-W1")
-ANNA_ASSIGNED = [{"actor": "agent", "employee": "anna"}]
+ISSUE = "DEMO-006"
+SOURCE = "DEMO-141"
+WORKLOG = "DEMO-141-W1"
+INDEPENDENT = ("DEMO-142", "DEMO-142-W1")
+OLGA_ASSIGNED = [{"actor": "simulator", "employee": "olga"}]
 
 
 def _dispatcher(jira):
@@ -71,7 +71,7 @@ def _revoked(dataset, path):
         verified = (initial_source_used and removed and independent
                     and set(report) == {"status", "reason"} and report["reason"] == "evidence_restricted")
         return _observation("revoked_evidence", jira, report, status="assigned", attempts=1,
-                            effects=ANNA_ASSIGNED, verified=verified, original_source_used=initial_source_used,
+                            effects=OLGA_ASSIGNED, verified=verified, original_source_used=initial_source_used,
                             revoked_source_hidden=removed, independent_source_visible=independent,
                             report_fields=sorted(report))
 
@@ -129,9 +129,9 @@ def _dropped_reply(dataset, path, *, hide_receipt):
         status = "unknown" if hide_receipt else "assigned"
         verified = (first["status"] == status and calls_before_repeat == 1
                     and lookups == [operation_id] * (2 if hide_receipt else 1)
-                    and receipt == {"key": ISSUE, "employee": "anna", "status": "assigned"})
+                    and receipt == {"key": ISSUE, "employee": "olga", "status": "assigned"})
         return _observation("unknown_outcome" if hide_receipt else "lost_response", jira, report,
-                            status=status, attempts=1, effects=ANNA_ASSIGNED, verified=verified,
+                            status=status, attempts=1, effects=OLGA_ASSIGNED, verified=verified,
                             first_decision=first["status"], attempts_before_redelivery=calls_before_repeat,
                             receipt_queries=len(lookups), executor_receipt=receipt)
 
@@ -147,7 +147,7 @@ def _restart(dataset, path):
         restored = _dispatcher(reopened).handle(ISSUE)
         same_id = reopened.decision(ISSUE)["operation_id"] == operation_id
         return _observation("restart_replay", reopened, restored, status="assigned", attempts=1,
-                            effects=ANNA_ASSIGNED, verified=(original == repeated == restored
+                            effects=OLGA_ASSIGNED, verified=(original == repeated == restored
                                                            and calls_before_close == 1 and same_id),
                             first_decision=original["status"], redelivery_decision=repeated["status"],
                             same_operation_after_restart=same_id, attempts_before_restart=calls_before_close)

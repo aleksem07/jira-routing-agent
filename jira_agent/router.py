@@ -35,6 +35,15 @@ class HistoryIncomplete(Exception):
     """The reader cannot certify traversal of the routing scope."""
 
 
+MANUAL_HINTS = {
+    "tie": "Сравните кандидатов с одинаковым опытом.",
+    "history_incomplete": "Проверьте период и полноту истории работ.",
+    "unclear_request": "Уточните систему и требуемую операцию.",
+    "no_confirmed_experience": "Проверьте наличие подтверждённых работ нужного класса.",
+    "no_eligible_employee": "Проверьте доступность сотрудников для этой заявки.",
+}
+
+
 def manual(reason: str) -> dict:
     return {"status": "manual", "reason": reason}
 
@@ -49,6 +58,10 @@ def rank_votes(votes):
     if len(winners) != 1:
         return manual("tie")
     return prepare_assignment(votes, winners[0])
+
+
+SENSITIVE_ACTIONS = {"revoke", "unlock", "reset"}
+MIN_CARDS = 2
 
 
 def prepare_assignment(votes, winner):
@@ -155,7 +168,15 @@ class Router:
         except HistoryIncomplete:
             return manual("history_incomplete")
 
-        result = self.select(label, votes) if votes and self.select is not None else rank_votes(votes)
+        result = rank_votes(votes)
+        if result["status"] != "prepared":
+            return result
+        if label[0] in SENSITIVE_ACTIONS:
+            return manual("sensitive_action")
+        if len(result["evidence"]) < MIN_CARDS:
+            return manual("insufficient_evidence")
+        if self.select is not None:
+            result = self.select(label, votes)
         if result["status"] == "prepared":
             result.update(version=issue["version"], label=list(label), history_revision=revision)
         return result

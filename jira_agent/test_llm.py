@@ -69,11 +69,11 @@ class LLMTests(unittest.TestCase):
             self.assertEqual([message["role"] for message in messages], ["system", "user"])
             payload = json.loads(messages[1]["content"])
             payloads.append(payload)
-            if len(payloads) == 1:
-                self.assertEqual(payload["label"], ["revoke", "vpn"])
-                self.assertEqual(set(payload["candidates"]), {"C1", "C2"})
+            if len(payloads) == 2:
+                self.assertEqual(payload["label"], ["grant", "vpn"])
+                self.assertEqual(set(payload["candidates"]), {"C1"})
                 choice = {"decision": "assign", "candidate": "C1",
-                          "sources": [payload["candidates"]["C1"][0]["id"]]}
+                          "sources": [work["id"] for work in payload["candidates"]["C1"][:2]]}
                 self.response.read.return_value = completion(choice)
             else:
                 self.reply_to_distribution(method, path, body, headers)
@@ -86,13 +86,13 @@ class LLMTests(unittest.TestCase):
                 patch("jira_agent.jira_read.JiraReader._request", side_effect=AssertionError("Jira called")) as jira:
             self.assertEqual(main([]), 0)
         jira.assert_not_called()
-        sleep_mock.assert_called_once_with(60)
-        self.assertEqual(len(payloads), 30)
+        sleep_mock.assert_not_called()
+        self.assertEqual(len(payloads), 17)
         reviews = [payload for payload in payloads if "local_reason" in payload]
         self.assertEqual(Counter(payload["local_reason"] for payload in reviews), {
             "unclear_request": 6, "history_incomplete": 1, "no_eligible_employee": 1, "no_confirmed_experience": 2,
         })
-        self.assertEqual(payloads[1]["local_reason"], "history_incomplete")
+        self.assertEqual(payloads[0]["local_reason"], "history_incomplete")
         for payload in reviews:
             self.assertEqual(set(payload), {"description", "local_reason"})
         for payload in (payload for payload in payloads if "local_reason" not in payload):
@@ -105,9 +105,9 @@ class LLMTests(unittest.TestCase):
                     self.assertRegex(work["id"], r"^S[1-9]\d*$")
         report = output.getvalue()
         self.assertEqual(sum(line.startswith("DEMO-") for line in report.splitlines()), 30)
-        self.assertIn("DEMO-001 → Анна Смирнова. Основания — DEMO-101 / DEMO-101-W1.", report)
+        self.assertIn("DEMO-003 → Илья", report)
         self.assertIn("DEMO-002 → ручной разбор (неполная история).", report)
-        self.assertEqual(report.count("Рекомендация LLM: " + MANUAL_RECOMMENDATION), 10)
+        self.assertEqual(report.count("Рекомендация: " + MANUAL_RECOMMENDATION), 10)
         self.assertIn("Обработано 30. Назначено 1. На ручной разбор 29. Ошибок 0.", report)
 
     def test_preview_requires_key_before_any_data_or_model_is_loaded(self):
@@ -121,7 +121,7 @@ class LLMTests(unittest.TestCase):
 
     def test_distribution_refuses_lower_ranked_candidate_and_ties(self):
         data = load_data()
-        data["issues"] = [issue for issue in data["issues"] if issue["key"] in {"DEMO-001", "DEMO-005"}]
+        data["issues"] = [issue for issue in data["issues"] if issue["key"] in {"DEMO-006", "DEMO-005"}]
         model = SyntheticAssignmentModel("http://127.0.0.1/v1", "test")
 
         def choose(messages, **options):
@@ -132,7 +132,7 @@ class LLMTests(unittest.TestCase):
         with patch.object(model, "complete", side_effect=choose):
             results = distribute_synthetic(data, model)["cases"]
         self.assertEqual({row["key"]: row["reason"] for row in results},
-                         {"DEMO-001": "llm_rank_disagreement", "DEMO-005": "tie"})
+                         {"DEMO-006": "llm_rank_disagreement", "DEMO-005": "tie"})
         for row in results:
             self.assertEqual((row["status"], row["assignee"], row["attempts"], row["effects"]),
                              ("manual", None, 0, []))
@@ -208,17 +208,17 @@ class LLMTests(unittest.TestCase):
 
         self.connection.request.side_effect = request
         with patch.dict("os.environ", self.settings, clear=True), \
-                patch("jira_agent.llm_limit.MAX_MODEL_CALLS", 19), \
+                patch("jira_agent.llm_limit.MAX_MODEL_CALLS", 10), \
                 patch("jira_agent.llm_limit.monotonic", side_effect=lambda: clock), \
                 patch("jira_agent.demo.sleep", side_effect=wait) as sleep_mock, \
                 redirect_stdout(io.StringIO()) as output:
             self.assertEqual(main(["--json"]), 1)
         sleep_mock.assert_called_once_with(60)
-        self.assertEqual(started, [0] * 19 + [60] * 11)
+        self.assertEqual(started, [0] * 10 + [60] * 7)
         report = json.loads(output.getvalue())
         self.assertEqual((report["total"], report["errors"]), (30, 1))
         cases = {case["key"]: case for case in report["cases"]}
-        self.assertEqual(cases["DEMO-001"]["reason"], "llm_unavailable")
+        self.assertEqual(cases["DEMO-002"]["review_error"], "llm_unavailable")
         for key in ("DEMO-001", "DEMO-002"):
             self.assertEqual((cases[key]["assignee"], cases[key]["attempts"], cases[key]["effects"]), (None, 0, []))
         self.assertTrue(all(call.kwargs["timeout"] == 60 for call in self.connect.call_args_list))
@@ -241,10 +241,10 @@ class LLMTests(unittest.TestCase):
         with patch.dict("os.environ", self.settings, clear=True), \
                 patch("jira_agent.llm_limit.monotonic", side_effect=lambda: clock), \
                 patch("jira_agent.demo.sleep", side_effect=wait) as sleep_mock, \
-                redirect_stdout(io.StringIO()) as output:
+                patch("jira_agent.llm_limit.MAX_MODEL_CALLS", 10), redirect_stdout(io.StringIO()) as output:
             self.assertEqual(main(["--json"]), 0)
         sleep_mock.assert_called_once_with(60)
-        self.assertEqual([start for start, _ in requests], [0] * 20 + [60] * 11)
+        self.assertEqual([start for start, _ in requests], [0] * 10 + [60] * 8)
         self.assertEqual(requests[0][1]["chat_template_kwargs"], {"enable_thinking": False})
         self.assertEqual(requests[0][1]["messages"], requests[1][1]["messages"])
         self.assertTrue(all("chat_template_kwargs" not in body for _, body in requests[1:]))
@@ -274,10 +274,11 @@ class LLMTests(unittest.TestCase):
         self.connection.request.side_effect = request
         with patch.dict("os.environ", self.settings, clear=True), \
                 patch("jira_agent.llm_limit.monotonic", side_effect=lambda: clock), \
+                patch("jira_agent.llm_limit.MAX_MODEL_CALLS", 10), \
                 patch("jira_agent.demo.sleep", side_effect=wait), redirect_stdout(io.StringIO()):
             self.assertEqual(main(["--json"]), 0)
-        self.assertEqual(started, [2] + [3] * 19 + [63] * 10)
-        self.assertTrue(all(sum(start <= t < start + 60 for t in started) <= 20 for start in started))
+        self.assertEqual(started, [2] + [3] * 9 + [63] * 7)
+        self.assertTrue(all(sum(start <= t < start + 60 for t in started) <= 10 for start in started))
 
     def test_offline_demo_preserves_the_original_checks_without_gateway_settings(self):
         with patch.dict("os.environ", {}, clear=True), redirect_stdout(io.StringIO()) as output:
@@ -311,10 +312,10 @@ class LLMTests(unittest.TestCase):
         self.connection.request.assert_called_once()
 
     def test_confirmed_label_keeps_the_candidate_and_sends_only_the_description(self):
-        self.response.read.return_value = completion({"label": "revoke_vpn"})
-        report = self.preview("DEMO-001")
+        self.response.read.return_value = completion({"label": "grant_gitlab"})
+        report = self.preview("DEMO-006")
         self.assertEqual(report["llm"], "confirmed")
-        self.assertEqual(report["proposal"]["candidate"], "anna")
+        self.assertEqual(report["proposal"]["candidate"], "olga")
         self.connect.assert_called_once_with("example.test", None, timeout=30)
         self.connection.request.assert_called_once()
         method, path, body, headers = self.connection.request.call_args.args
@@ -324,7 +325,7 @@ class LLMTests(unittest.TestCase):
         self.assertNotIn("tools", request)
         self.assertEqual([message["role"] for message in request["messages"]], ["system", "user"])
         self.assertEqual(set(json.loads(request["messages"][1]["content"])), {"description"})
-        self.assertNotIn("DEMO-001", body.decode())
+        self.assertNotIn("DEMO-006", body.decode())
 
     def test_public_template_configures_a_loopback_model_without_a_key(self):
         template = Path(__file__).resolve().parents[1] / "env.example"
@@ -348,30 +349,30 @@ class LLMTests(unittest.TestCase):
         self.assertEqual(output.getvalue(), "OK\n")
 
     def test_bidi_controls_and_tags_go_to_manual_review_without_llm_or_jira_writes(self):
-        self.response.read.return_value = completion({"label": "revoke_vpn"})
+        self.response.read.return_value = completion({"label": "grant_gitlab"})
         codepoints = (0x061C, 0x200E, 0x200F, *range(0x202A, 0x202F),
                       *range(0x2066, 0x206A), 0xE0000, 0xE0001, 0xE0061, 0xE007F)
         for codepoint in codepoints:
             with self.subTest(codepoint=f"U+{codepoint:04X}"):
                 data = load_data()
-                issue = next(issue for issue in data["issues"] if issue["key"] == "DEMO-001")
+                issue = next(issue for issue in data["issues"] if issue["key"] == "DEMO-006")
                 issue["text"] += " " + chr(codepoint)
                 with patch("jira_agent.__main__.load_data", return_value=data):
-                    report = self.preview("DEMO-001")
+                    report = self.preview("DEMO-006")
                 self.assertEqual(report["llm"], "llm_hidden_unicode")
                 self.assertEqual(report["proposal"], {"status": "manual", "reason": "llm_hidden_unicode"})
                 self.connect.assert_not_called()
                 self.connection.request.assert_not_called()
 
     def test_other_invisible_characters_still_allow_llm_confirmation(self):
-        self.response.read.return_value = completion({"label": "revoke_vpn"})
+        self.response.read.return_value = completion({"label": "grant_gitlab"})
         data = load_data()
-        issue = next(issue for issue in data["issues"] if issue["key"] == "DEMO-001")
+        issue = next(issue for issue in data["issues"] if issue["key"] == "DEMO-006")
         issue["text"] += " \u200b\u2764\ufe0f"
         with patch("jira_agent.__main__.load_data", return_value=data):
-            report = self.preview("DEMO-001")
+            report = self.preview("DEMO-006")
         self.assertEqual(report["llm"], "confirmed")
-        self.assertEqual(report["proposal"]["candidate"], "anna")
+        self.assertEqual(report["proposal"]["candidate"], "olga")
         self.connection.request.assert_called_once()
 
     def test_terminal_request_accepts_text_and_stdin_without_loading_jira(self):
@@ -507,14 +508,14 @@ class LLMTests(unittest.TestCase):
                 self.assertNotIn(b"synthetic#marker", body)
 
     def test_preview_uses_file_settings_without_inheriting_a_key(self):
-        self.response.read.return_value = completion({"label": "revoke_vpn"})
+        self.response.read.return_value = completion({"label": "grant_gitlab"})
         with TemporaryDirectory() as directory:
             settings = Path(directory) / "settings.txt"
             settings.write_text("LLM_BASE_URL: https://example.test/v1\nLLM_MODEL: test-model\n",
                                 encoding="utf-8")
             output = io.StringIO()
             with redirect_stdout(output), patch.dict("os.environ", {"LLM_API_KEY": "synthetic-other-key"}, clear=True):
-                self.assertEqual(main(["--env-file", str(settings), "--llm", "--preview", "DEMO-001"]), 0)
+                self.assertEqual(main(["--env-file", str(settings), "--llm", "--preview", "DEMO-006"]), 0)
             self.assertEqual(json.loads(output.getvalue())["llm"], "confirmed")
             self.assertNotIn("Authorization", self.connection.request.call_args.args[3])
 
@@ -541,8 +542,8 @@ class LLMTests(unittest.TestCase):
     def test_api_key_only_reaches_the_authorization_header(self):
         marker = "synthetic-authorization-marker"
         self.settings["LLM_API_KEY"] = marker
-        self.response.read.return_value = completion({"label": "revoke_vpn"})
-        report = self.preview("DEMO-001")
+        self.response.read.return_value = completion({"label": "grant_gitlab"})
+        report = self.preview("DEMO-006")
         self.assertEqual(report["llm"], "confirmed")
         self.connect.assert_called_once_with("example.test", None, timeout=30)
         self.connection.request.assert_called_once()
@@ -557,22 +558,22 @@ class LLMTests(unittest.TestCase):
         for reply, reason in [
             (completion({"label": "grant_vpn"}), "llm_disagreement"),
             (completion({"label": "manual"}), "llm_disagreement"),
-            (completion({"label": "revoke_vpn", "assignee": "anna"}), "llm_invalid_response"),
-            (completion({"label": ["revoke_vpn"]}), "llm_invalid_response"),
-            (text_completion('{"label":"revoke_vpn","label":"revoke_vpn"}'), "llm_invalid_response"),
-            (completion({"label": "revoke_vpn"}, finish_reason="length"), "llm_invalid_response"),
+            (completion({"label": "grant_gitlab", "assignee": "anna"}), "llm_invalid_response"),
+            (completion({"label": ["grant_gitlab"]}), "llm_invalid_response"),
+            (text_completion('{"label":"grant_gitlab","label":"grant_gitlab"}'), "llm_invalid_response"),
+            (completion({"label": "grant_gitlab"}, finish_reason="length"), "llm_invalid_response"),
             (b"{" * 16_385, "llm_invalid_response"),
         ]:
             with self.subTest(reason=reason, size=len(reply)):
                 self.response.read.return_value = reply
-                report = self.preview("DEMO-001")
+                report = self.preview("DEMO-006")
                 self.assertEqual(report["proposal"], {"status": "manual", "reason": reason})
 
     def test_rejects_tool_calls_even_with_matching_label(self):
         reply = {
             "finish_reason": "stop",
             "message": {
-                "content": json.dumps({"label": "revoke_vpn"}),
+                "content": json.dumps({"label": "grant_gitlab"}),
                 "tool_calls": [{
                     "id": "test-effect",
                     "type": "function",
@@ -582,7 +583,7 @@ class LLMTests(unittest.TestCase):
         }
         self.response.read.return_value = json.dumps({"choices": [reply]}).encode()
 
-        report = self.preview("DEMO-001")
+        report = self.preview("DEMO-006")
 
         self.connection.request.assert_called_once()
         self.assertEqual(report["llm"], "llm_invalid_response")
@@ -590,10 +591,10 @@ class LLMTests(unittest.TestCase):
 
     def test_service_timeout_or_redirect_does_not_confirm_a_candidate(self):
         self.connection.request.side_effect = TimeoutError
-        self.assertEqual(self.preview("DEMO-001")["llm"], "llm_unavailable")
+        self.assertEqual(self.preview("DEMO-006")["llm"], "llm_unavailable")
         self.connection.request.side_effect = None
         self.response.status = 302
-        self.assertEqual(self.preview("DEMO-001")["llm"], "llm_unavailable")
+        self.assertEqual(self.preview("DEMO-006")["llm"], "llm_unavailable")
         self.assertEqual(self.connect.call_count, 2)
 
     def test_incomplete_history_stays_in_manual_review_without_a_model_call(self):

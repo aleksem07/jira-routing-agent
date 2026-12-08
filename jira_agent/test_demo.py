@@ -18,6 +18,17 @@ class DemonstrationTests(unittest.TestCase):
                 self.assertEqual(len(row["effects"]), row["attempts"])
         self.assertEqual(report["writes_for_expected_manual"], 0)
 
+    def test_model_subset_must_still_support_assignment(self):
+        from unittest.mock import Mock
+        from .demo import distribute_synthetic
+        data = load_data()
+        data["issues"] = [row for row in data["issues"] if row["key"] == "DEMO-003"]
+        model = Mock()
+        model.choose.return_value = {"candidate": "C1", "sources": ["S1"]}
+        case, = distribute_synthetic(data, model)["cases"]
+        self.assertEqual((case["reason"], case["assignee"], case["attempts"], case["effects"]),
+                         ("insufficient_evidence", None, 0, []))
+
     def test_security_probes(self):
         checks = run_probes(load_data())
         self.assertEqual({row["case"] for row in checks}, {

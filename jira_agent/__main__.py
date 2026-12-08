@@ -16,6 +16,8 @@ from .router import Router, manual
 
 MAX_TERMINAL_OUTPUT_TOKENS = 10_000
 REASONS = {
+    "sensitive_action": "операция требует решения дежурного",
+    "insufficient_evidence": "требуются две независимые завершённые заявки",
     "history_incomplete": "неполная история",
     "unclear_request": "неясны действие или система",
     "no_eligible_employee": "нет допустимого сотрудника",
@@ -93,7 +95,7 @@ def _print_distribution(report, people):
             outcome = "ручной разбор" if status == "manual" else "назначение не подтверждено"
             print(f"{key} → {outcome} ({reason}).")
             if "recommendation" in case:
-                print(f"  Рекомендация LLM: {case['recommendation']}")
+                print(f"  Рекомендация: {case['recommendation']}")
             elif "review_error" in case:
                 error = REASONS.get(case["review_error"], case["review_error"])
                 print(f"  Ошибка рекомендации LLM ({error}).")
@@ -196,9 +198,9 @@ def main(argv=None):
                          ensure_ascii=False, indent=2))
     else:
         names = {p["id"]: p["name"] for p in data["people"]}
-        case = demo["DEMO-001"]
+        case = demo["DEMO-006"]
         print(f"Локальная демонстрация Jira · модель {MODEL_VERSION}\n")
-        print(f"DEMO-001 → {names.get(case['assignee'], case['assignee'])}. "
+        print(f"DEMO-006 → {names.get(case['assignee'], case['assignee'])}. "
               f"Вызовов назначения: {case['attempts']}.")
         for who, refs in case["decision"].get("sources_by_employee", {}).items():
             evidence = ", ".join(f"{key} / {log}" for key, log in refs)

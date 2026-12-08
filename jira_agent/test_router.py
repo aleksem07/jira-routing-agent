@@ -14,7 +14,7 @@ AUDIENCE = ["router", "manager"]
 
 def historical(key, who, closed):
     return {
-        "key": key, "project": "DEMO", "closed": closed, "text": "Отозвать VPN",
+        "key": key, "project": "DEMO", "closed": closed, "text": "Выдать VPN",
         "readers": list(AUDIENCE), "changes": [{"at": 1, "employee": who}],
         "worklogs": [{"id": key + "-W", "at": closed - 1, "recorded": closed,
                       "employee": who, "kind": "completed", "readers": list(AUDIENCE)}],
@@ -26,7 +26,7 @@ def dataset():
         "people": [{"id": who, "name": who, "active": True, "group": True}
                    for who in ("anna", "ilya")],
         "issues": [{"key": KEY, "project": "DEMO", "created": 100,
-                    "text": "Отозвать VPN", "eligible": ["anna", "ilya"]}],
+                    "text": "Выдать VPN", "eligible": ["anna", "ilya"]}],
         "history": [historical("DEMO-H1", "anna", 15),
                     historical("DEMO-H2", "anna", 25), historical("DEMO-H3", "ilya", 30)],
     }
@@ -42,12 +42,37 @@ class RouterTests(unittest.TestCase):
     def open(self, **router_options):
         gateway = MockJira(self.path, self.data)
         self.addCleanup(gateway.close)
-        router = Router(gateway, LocalModel(), page_size=1, **router_options)
+        router_options.setdefault("page_size", 1)
+        router = Router(gateway, LocalModel(), **router_options)
         return gateway, Dispatcher(router, gateway, gateway)
+
+    def test_duplicate_and_conflicting_history(self):
+        from copy import deepcopy
+        card = self.data["history"][0]
+        card["worklogs"].append(deepcopy(card["worklogs"][0]))
+        self.data["history"].append(deepcopy(card))
+        gateway, agent = self.open()
+        self.assertEqual(agent.handle(KEY)["counts"], {"anna": 2, "ilya": 1})
+        for conflict in ("version", "employee"):
+            self.path = self.path.with_name(conflict + ".sqlite")
+            other = self.data["history"][-1]
+            other["worklogs"][-1][conflict] = "changed"
+            gateway, agent = self.open()
+            self.assertEqual(agent.handle(KEY)["reason"], "history_incomplete")
+            self.assertEqual((gateway.attempts(KEY), gateway.effects(KEY)), (0, []))
+            other["worklogs"][-1] = deepcopy(card["worklogs"][0])
+
+    def test_two_logs_on_one_card_are_one_vote(self):
+        self.data["history"] = self.data["history"][:1]
+        card = self.data["history"][0]
+        card["worklogs"].append(dict(card["worklogs"][0], id="another"))
+        gateway, agent = self.open()
+        self.assertEqual(agent.handle(KEY)["reason"], "insufficient_evidence")
+        self.assertEqual((gateway.attempts(KEY), gateway.effects(KEY)), (0, []))
 
     def test_partial_history_zero_writes(self):
         self.data["issues"][0]["fail_page"] = 1
-        gateway, agent = self.open()
+        gateway, agent = self.open(page_size=2)
         decision = agent.handle(KEY)
         self.assertEqual(gateway.attempts(KEY), 0, "EARS-INCOMPLETE-ZERO-WRITES")
         self.assertEqual(decision["reason"], "history_incomplete")
@@ -68,9 +93,8 @@ class RouterTests(unittest.TestCase):
         self.data["history"] += [late, historical("DEMO-FUTURE", "anna", 101)]
         gateway, agent = self.open()
         decision = agent.handle(KEY)
-        self.assertEqual(decision["counts"], {"ilya": 1})
-        self.assertEqual(decision["candidate"], "ilya")
-        self.assertEqual(gateway.effects(KEY), [{"actor": "agent", "employee": "ilya"}])
+        self.assertEqual(decision, {"status": "manual", "reason": "insufficient_evidence"})
+        self.assertEqual(gateway.effects(KEY), [])
         rows, _ = gateway.history_page(KEY, 0, 20)
         self.assertNotIn(card["key"], [row["key"] for row in rows])
         self.assertEqual(next(row for row in rows if row["key"] == late["key"])["worklogs"], [])
@@ -87,7 +111,7 @@ class RouterTests(unittest.TestCase):
     def test_count_then_last_resolution_and_exact_tie(self):
         self.data["history"] = self.data["history"][1:]
         gateway, agent = self.open()
-        self.assertEqual(agent.router.propose(KEY)["candidate"], "ilya")
+        self.assertEqual(agent.router.propose(KEY)["reason"], "insufficient_evidence")
         self.assertEqual(gateway.attempts(KEY), 0)
         self.path = self.path.with_name("tie.sqlite")
         self.data["history"][0]["closed"] = 30
@@ -139,7 +163,7 @@ class RouterTests(unittest.TestCase):
         reopened, restarted = self.open()
         self.assertEqual(restarted.handle(KEY)["status"], "assigned")
         self.assertEqual(reopened.attempts(KEY), 1)
-        self.assertEqual(reopened.effects(KEY), [{"actor": "agent", "employee": "anna"}])
+        self.assertEqual(reopened.effects(KEY), [{"actor": "simulator", "employee": "anna"}])
         reopened.manual_assign(KEY, "ilya")
         self.assertEqual(restarted.handle(KEY)["reason"], "human_override")
         self.assertEqual(reopened.issue(KEY)["assignee"], "ilya")
