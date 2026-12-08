@@ -133,7 +133,7 @@ class Wire:
         return FakeConnection()
 
 
-class PilotTests(unittest.TestCase):
+class PilotFixture(unittest.TestCase):
     def setUp(self):
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -181,6 +181,8 @@ class PilotTests(unittest.TestCase):
         self.llm.assert_not_called()
         return status, json.loads(raw)
 
+
+class PilotTests(PilotFixture):
     def test_operator_reads_ranked_evidence_and_logs_only_metadata(self):
         with self.assertLogs("jira_agent.pilot.audit", "INFO") as logs:
             status, result = self.request(self.app())

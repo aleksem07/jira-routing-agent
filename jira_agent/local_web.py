@@ -9,6 +9,7 @@ from time import monotonic
 from wsgiref.simple_server import WSGIRequestHandler, WSGIServer, make_server
 
 from .stand_security import Admission, Busy, Credentials, RunLog
+from .router import MANUAL_HINTS
 from .demo import CURRENT_DATASET, DATASETS, REVIEW_HINTS, complete_dialogue, distribute_synthetic, load_data
 from .llm import EnvFileError, LLMClient, LLMError, LLMSettings, SyntheticAssignmentModel
 
@@ -104,7 +105,7 @@ def respond(start_response, status, body, content_type="application/json", heade
 def public_report(report, run_id):
     cases = []
     for case in report["cases"]:
-        hint = REVIEW_HINTS.get(case["reason"], "")
+        hint = REVIEW_HINTS.get(case["reason"]) or MANUAL_HINTS.get(case["reason"], "")
         if case["status"] != "assigned" and not hint:
             hint = "Дежурному нужно проверить заявку и её историю."
         cases.append(dict(key=case["key"], status=case["status"], reason=case["reason"], hint=hint))
@@ -184,6 +185,7 @@ def create_app(ask_model, distribution_model, port, credentials, audit_dir, *,
 
 
 class WebServer(ThreadingMixIn, WSGIServer):
+    request_queue_size = 64
     daemon_threads = True
 
 

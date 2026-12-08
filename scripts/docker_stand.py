@@ -24,6 +24,10 @@ PORT = 8767
 ROUTES = {("GET", "/"), ("POST", "/api/ask"), ("POST", "/api/distribute")}
 
 
+class RelayServer(ThreadingHTTPServer):
+    request_queue_size = 64
+
+
 class Relay(BaseHTTPRequestHandler):
     timeout = 8
 
@@ -213,7 +217,7 @@ def main(argv=None):
     issue.add_argument("role", choices=("reader", "operator"))
     args = parser.parse_args(argv)
     if args.action == "relay":
-        with ThreadingHTTPServer((LOOPBACK, PORT), Relay) as server:
+        with RelayServer((LOOPBACK, PORT), Relay) as server:
             server.upstream = UPSTREAM
             server.serve_forever()
         return

@@ -35,6 +35,15 @@ class HistoryIncomplete(Exception):
     """The reader cannot certify traversal of the routing scope."""
 
 
+MANUAL_HINTS = {
+    "tie": "Сравните кандидатов с одинаковым опытом.",
+    "history_incomplete": "Проверьте период и полноту истории работ.",
+    "unclear_request": "Уточните систему и требуемую операцию.",
+    "no_confirmed_experience": "Проверьте наличие подтверждённых работ нужного класса.",
+    "no_eligible_employee": "Проверьте доступность сотрудников для этой заявки.",
+}
+
+
 def manual(reason: str) -> dict:
     return {"status": "manual", "reason": reason}
 

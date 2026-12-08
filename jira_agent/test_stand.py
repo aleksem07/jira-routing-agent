@@ -158,7 +158,7 @@ def check_commands():
 
         server = make_server("127.0.0.1", 0, None, server_class=local_web.WebServer,
                              handler_class=local_web.RequestHandler)
-        from scripts.docker_stand import Relay
+        from scripts.docker_stand import Relay, RelayServer
         tokens = {name: name * 8 for name in ("reader", "first")}
         credentials = local_web.Credentials([
             dict(subject=name, role="reader" if name == "reader" else "operator",
@@ -167,7 +167,7 @@ def check_commands():
                                    lambda: SyntheticAssignmentModel(base_url, "docker-fixture"), server.server_port,
                                    credentials, directory)
         server.set_app(app)
-        proxy = ThreadingHTTPServer(("127.0.0.1", 0), Relay)
+        proxy = RelayServer(("127.0.0.1", 0), Relay)
         proxy.upstream = f"127.0.0.1:{server.server_port}"
         with running(server), running(proxy) as port:
             def request(path, data=None, token=None, status=200, target=port):
@@ -195,7 +195,7 @@ def check_commands():
                     request("/api/ask", {"question": "test"}, token, 401, target)
                     request("/api/distribute", {}, token, 401, target)
                 request("/api/distribute", {}, tokens["reader"], 403, target)
-            with ThreadPoolExecutor(12) as pool:
+            with ThreadPoolExecutor(42) as pool:
                 cli = pool.submit(run, "jira_agent", *flags, "--json")
                 web = pool.submit(request, "/api/distribute", {}, tokens["first"])
                 # Wait until this run has acquired admission, including on slow hosts.
@@ -203,7 +203,7 @@ def check_commands():
                     if list(Path(directory).glob("*.jsonl")):
                         break
                     sleep(.01)
-                others = [pool.submit(request, "/api/distribute", {}, tokens["first"], 429) for _ in range(9)]
+                others = [pool.submit(request, "/api/distribute", {}, tokens["first"], 429) for _ in range(39)]
                 assert_equal(json.loads(request("/api/ask", {"question": "OK"}, tokens["reader"])), {"answer": "OK"}, "chat")
                 if web.done():
                     raise RuntimeError("Distribution finished before chat")

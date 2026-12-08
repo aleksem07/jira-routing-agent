@@ -9,7 +9,7 @@ from threading import Event
 from unittest.mock import Mock, patch
 
 from .llm import LLMError
-from .local_web import PORT, create_app
+from .local_web import PAGE, PORT, create_app
 from .stand_security import Admission, Busy, Credentials
 from .test_stand import choose_candidate
 
@@ -56,6 +56,14 @@ class LocalWebTests(unittest.TestCase):
             self.factory.assert_not_called()
             load.assert_not_called()
             self.assertEqual(list(Path(self.temp.name).iterdir()), [])
+
+    def test_answer_with_markup_stays_json_and_page_uses_a_text_sink(self):
+        self.ask.complete.return_value = "<strong>учебный текст</strong>"
+        code, headers, reply = self.request("ask", "reader")
+        self.assertEqual((code, reply["answer"]), (200, self.ask.complete.return_value))
+        self.assertIn("application/json", headers["Content-Type"])
+        self.assertIn(b"result.textContent = response.ok", PAGE)
+        self.assertNotIn(b"innerHTML", PAGE)
 
     def test_private_events_and_public_projection(self):
         for subject in ("first", "second"):
